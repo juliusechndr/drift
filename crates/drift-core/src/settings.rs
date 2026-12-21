@@ -1,0 +1,144 @@
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Shortcut that toggles the palette when the user has not chosen another one.
+///
+/// Written in Tauri accelerator syntax so it can be handed to the global shortcut
+/// plugin unchanged.
+pub const DEFAULT_HOTKEY: &str = "CommandOrControl+Shift+Space";
+
+/// User-editable preferences, persisted as `settings.json` in the config directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    /// Global shortcut that toggles the palette, in Tauri accelerator syntax.
+    pub hotkey: String,
+    /// Whether the user paused watching. While paused, new files are neither
+    /// analyzed nor suggested.
+    pub paused: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            hotkey: DEFAULT_HOTKEY.to_owned(),
+            paused: false,
+        }
+    }
+}
+
+impl Settings {
+    /// Trims the shortcut and rejects values that cannot be registered.
+    pub fn validate(&mut self) -> Result<(), SettingsError> {
+        self.hotkey = self.hotkey.trim().to_owned();
+        if self.hotkey.is_empty() {
+            return Err(SettingsError::EmptyHotkey);
+        }
+        if self.hotkey.chars().any(char::is_whitespace) {
+            return Err(SettingsError::HotkeyHasWhitespace);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SettingsError {
+    #[error("the hotkey cannot be empty")]
+    EmptyHotkey,
+    #[error("the hotkey cannot contain whitespace")]
+    HotkeyHasWhitespace,
+}
+
+/// Formats an accelerator for display, for example `CommandOrControl+Shift+Space`
+/// becomes `Ctrl+Shift+Space` on Windows/Linux and `⌘⇧Space` on macOS.
+pub fn format_hotkey(accelerator: &str, macos: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for raw in accelerator.split('+') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let label = match (token.to_ascii_lowercase().as_str(), macos) {
+            ("commandorcontrol" | "cmdorctrl", false) => "Ctrl".to_owned(),
+            ("commandorcontrol" | "cmdorctrl", true) => "⌘".to_owned(),
+            ("command" | "cmd", true) => "⌘".to_owned(),
+            ("command" | "cmd", false) => "Super".to_owned(),
+            ("control" | "ctrl", true) => "⌃".to_owned(),
+            ("control" | "ctrl", false) => "Ctrl".to_owned(),
+            ("shift", true) => "⇧".to_owned(),
+            ("shift", false) => "Shift".to_owned(),
+            ("alt" | "option", true) => "⌥".to_owned(),
+            ("alt" | "option", false) => "Alt".to_owned(),
+            ("super" | "meta", true) => "⌘".to_owned(),
+            ("super" | "meta", false) => "Super".to_owned(),
+            _ => token.to_owned(),
+        };
+        parts.push(label);
+    }
+
+    if macos {
+        parts.concat()
+    } else {
+        parts.join("+")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_the_documented_hotkey_and_unpaused() {
+        let settings = Settings::default();
+        assert_eq!(settings.hotkey, DEFAULT_HOTKEY);
+        assert!(!settings.paused);
+    }
+
+    #[test]
+    fn trims_surrounding_whitespace() {
+        let mut settings = Settings {
+            hotkey: "  Ctrl+Alt+D  ".to_owned(),
+            paused: true,
+        };
+        settings.validate().unwrap();
+        assert_eq!(settings.hotkey, "Ctrl+Alt+D");
+    }
+
+    #[test]
+    fn rejects_empty_hotkeys() {
+        let mut settings = Settings {
+            hotkey: "   ".to_owned(),
+            paused: false,
+        };
+        assert_eq!(settings.validate(), Err(SettingsError::EmptyHotkey));
+    }
+
+    #[test]
+    fn rejects_inner_whitespace() {
+        let mut settings = Settings {
+            hotkey: "Ctrl + Space".to_owned(),
+            paused: false,
+        };
+        assert_eq!(settings.validate(), Err(SettingsError::HotkeyHasWhitespace));
+    }
+
+    #[test]
+    fn formats_hotkeys_for_windows_and_linux() {
+        assert_eq!(
+            format_hotkey("CommandOrControl+Shift+Space", false),
+            "Ctrl+Shift+Space"
+        );
+        assert_eq!(format_hotkey("Ctrl+Alt+D", false), "Ctrl+Alt+D");
+        assert_eq!(format_hotkey("Super+Space", false), "Super+Space");
+    }
+
+    #[test]
+    fn formats_hotkeys_for_macos() {
+        assert_eq!(
+            format_hotkey("CommandOrControl+Shift+Space", true),
+            "⌘⇧Space"
+        );
+        assert_eq!(format_hotkey("Ctrl+Alt+D", true), "⌃⌥D");
+        assert_eq!(format_hotkey("Command+Option+K", true), "⌘⌥K");
+    }
+}

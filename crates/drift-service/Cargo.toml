@@ -1,0 +1,18 @@
+[package]
+name = "drift-service"
+description = "Headless watcher, stability gate, and reconciliation engine for Drift."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+drift-core.workspace = true
+drift-platform.workspace = true
+drift-store.workspace = true
+dunce.workspace = true
+notify.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

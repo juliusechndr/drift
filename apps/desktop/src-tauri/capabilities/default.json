@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Lets the palette window listen for backend events and open the native folder picker. All other work goes through Drift's own commands.",
+  "windows": ["palette"],
+  "permissions": ["core:default", "dialog:allow-open"]
+}

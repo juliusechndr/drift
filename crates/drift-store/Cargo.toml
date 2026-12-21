@@ -1,0 +1,15 @@
+[package]
+name = "drift-store"
+description = "SQLite persistence for Drift."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+drift-core.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,14 @@
+# Rust
+/target/
+
+# Frontend
+/apps/desktop/node_modules/
+/apps/desktop/dist/
+
+# Tauri generated schemas
+/apps/desktop/src-tauri/gen/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.log
