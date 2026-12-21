@@ -3,11 +3,13 @@
 //! M0 provides the resolved app directories and settings persistence. The filesystem
 //! watcher, trash, and open/reveal helpers join this crate in later milestones.
 
+pub mod fsops;
 pub mod paths;
 pub mod probe;
 pub mod settings;
 
-pub use paths::Paths;
+pub use fsops::{MoveMethod, missing_dirs, move_no_replace, plan_unique_path, remove_empty_dirs};
+pub use paths::{Paths, home_dir};
 pub use probe::{
     FileSnapshot, ProbeError, ProbedFile, now_ms, probe_file, snapshot_regular_file,
     system_time_to_ms,

@@ -6,9 +6,14 @@
 
 mod files;
 mod folders;
+mod operations;
 
 pub use files::{
     BaselineFile, FILE_STATE_BASELINE, FILE_STATE_PENDING, FileMetadata, FileRow, NewFile,
+};
+pub use operations::{
+    OPERATION_DONE, OPERATION_FAILED, OPERATION_KIND_MOVE, OPERATION_PENDING, OPERATION_UNDONE,
+    OperationRow,
 };
 
 use std::path::{Path, PathBuf};

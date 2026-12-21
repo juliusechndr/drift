@@ -18,7 +18,23 @@ pub struct WatchedFolder {
     pub missing: bool,
 }
 
-/// A file waiting in the inbox, enriched with the folder it arrived in.
+/// The rule match computed for a pending file, ready for display and approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestionView {
+    pub rule_name: String,
+    pub priority: i32,
+    /// Absolute destination directory (already rendered and normalized for this platform).
+    pub destination_dir: String,
+    /// Destination with the home directory shortened to `~`, for display.
+    pub destination_display: String,
+    /// Final file name at the destination, including any ` (1)` collision suffix.
+    pub suggested_name: String,
+    /// True when `suggested_name` differs from the file's current name.
+    pub renamed: bool,
+}
+
+/// A file waiting in the inbox, enriched with its folder and current rule suggestion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InboxItem {
@@ -34,6 +50,27 @@ pub struct InboxItem {
     pub detected_at_ms: i64,
     /// Last modification time reported by the filesystem.
     pub modified_at_ms: i64,
+    /// Current best rule match, or `None` when no rule applies yet.
+    #[serde(default)]
+    pub suggestion: Option<SuggestionView>,
+}
+
+/// Result of approving a file: where it went and the journal entry that can undo it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FiledFile {
+    pub operation_id: i64,
+    /// Name of the file before filing.
+    pub original_name: String,
+    /// Name at the destination (differs when a filename template or collision suffix applied).
+    pub target_name: String,
+    /// Absolute destination directory.
+    pub destination_dir: String,
+    /// Destination directory with the home directory shortened to `~`.
+    pub destination_display: String,
+    /// Full path of the filed file.
+    pub target_path: String,
+    pub rule_name: String,
 }
 
 #[cfg(test)]
@@ -53,6 +90,14 @@ mod tests {
             size_bytes: 2048,
             detected_at_ms: 100,
             modified_at_ms: 50,
+            suggestion: Some(SuggestionView {
+                rule_name: "Invoices".to_owned(),
+                priority: 100,
+                destination_dir: "/home/me/Documents/Finance/2026".to_owned(),
+                destination_display: "~/Documents/Finance/2026".to_owned(),
+                suggested_name: "invoice.pdf".to_owned(),
+                renamed: false,
+            }),
         };
         let json = serde_json::to_value(&item).unwrap();
         assert_eq!(json["folderName"], "Downloads");
@@ -60,5 +105,35 @@ mod tests {
         assert_eq!(json["sizeBytes"], 2048);
         assert_eq!(json["detectedAtMs"], 100);
         assert_eq!(json["kind"], "document");
+        assert_eq!(json["suggestion"]["ruleName"], "Invoices");
+        assert_eq!(
+            json["suggestion"]["destinationDisplay"],
+            "~/Documents/Finance/2026"
+        );
+        assert_eq!(json["suggestion"]["suggestedName"], "invoice.pdf");
+        assert_eq!(json["suggestion"]["renamed"], false);
+    }
+
+    #[test]
+    fn filed_files_serialize_with_camel_case_keys() {
+        let filed = FiledFile {
+            operation_id: 3,
+            original_name: "invoice.pdf".to_owned(),
+            target_name: "invoice.pdf".to_owned(),
+            destination_dir: "/home/me/Documents/Finance/2026".to_owned(),
+            destination_display: "~/Documents/Finance/2026".to_owned(),
+            target_path: "/home/me/Documents/Finance/2026/invoice.pdf".to_owned(),
+            rule_name: "Invoices".to_owned(),
+        };
+        let json = serde_json::to_value(&filed).unwrap();
+        assert_eq!(json["operationId"], 3);
+        assert_eq!(json["originalName"], "invoice.pdf");
+        assert_eq!(json["targetName"], "invoice.pdf");
+        assert_eq!(json["destinationDisplay"], "~/Documents/Finance/2026");
+        assert_eq!(
+            json["targetPath"],
+            "/home/me/Documents/Finance/2026/invoice.pdf"
+        );
+        assert_eq!(json["ruleName"], "Invoices");
     }
 }

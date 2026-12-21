@@ -25,6 +25,10 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 tempfile = "3"
 notify = "9"
 dunce = "1"
+regex = "1"
+globset = "0.4"
+toml = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 drift-core = { path = "crates/drift-core" }
 drift-store = { path = "crates/drift-store" }

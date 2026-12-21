@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -12,10 +13,12 @@ use crate::tray::TRAY_ID;
 
 /// Event emitted whenever the status snapshot changes.
 pub const STATUS_EVENT: &str = "status-changed";
-/// Event carrying a complete inbox snapshot (`Vec<InboxItem>`).
+/// Event carrying a complete inbox snapshot (`Vec<InboxItem>`), suggestions included.
 pub const INBOX_EVENT: &str = "inbox-changed";
 /// Event carrying a complete watched-folder snapshot (`Vec<WatchedFolder>`).
 pub const FOLDERS_EVENT: &str = "folders-changed";
+/// Event carrying the active rules and the last load error (`RulesState`).
+pub const RULES_EVENT: &str = "rules-changed";
 
 /// Managed Tauri state shared by tray events, shortcut callbacks, and palette commands.
 pub struct AppState {
@@ -29,6 +32,8 @@ pub struct AppState {
     pub hotkey_registered: AtomicBool,
     /// Tray item whose label reflects the paused state.
     pub pause_item: MenuItem<Wry>,
+    /// Full path of the user-editable `rules.toml`, for the Rules view.
+    pub rules_file: PathBuf,
     /// Mirrors the engine's inbox count so the status snapshot needs no engine round-trip.
     pub inbox_count: AtomicUsize,
     /// Mirrors the engine's watched-folder count.
@@ -65,8 +70,8 @@ pub fn emit_status(app: &AppHandle) {
     }
 }
 
-/// Applies a change notification from the watcher engine: updates the cached counts, then
-/// forwards any fresh snapshots and the new status to the palette.
+/// Applies a change notification from the watcher engine: updates the cached counts,
+/// refreshes the tray tooltip, then forwards any fresh snapshots and the new status.
 ///
 /// Called on the engine thread, including during startup before the palette is visible.
 pub fn apply_library_change(app: &AppHandle, change: Change) {
@@ -90,6 +95,12 @@ pub fn apply_library_change(app: &AppHandle, change: Change) {
     {
         tracing::warn!(error = %err, "could not emit the folder list");
     }
+    if let Some(rules) = change.rules
+        && let Err(err) = app.emit(RULES_EVENT, rules)
+    {
+        tracing::warn!(error = %err, "could not emit the rules state");
+    }
+    update_tray_tooltip(app);
     emit_status(app);
 }
 
@@ -125,7 +136,7 @@ pub fn set_paused(app: &AppHandle, paused: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Updates the tray tooltip and pause item label to match `paused`.
+/// Updates the tray pause item label to match `paused` and refreshes the tooltip.
 pub fn apply_paused_ui(app: &AppHandle, paused: bool) -> tauri::Result<()> {
     let state = app.state::<AppState>();
     state.pause_item.set_text(if paused {
@@ -133,8 +144,24 @@ pub fn apply_paused_ui(app: &AppHandle, paused: bool) -> tauri::Result<()> {
     } else {
         "Pause watching"
     })?;
-    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        tray.set_tooltip(Some(if paused { "Drift — paused" } else { "Drift" }))?;
-    }
+    update_tray_tooltip(app);
     Ok(())
+}
+
+/// Shows the inbox count and paused state in the tray tooltip (`Drift — 3 to review`).
+fn update_tray_tooltip(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let paused = state.settings().paused;
+    let inbox = state.inbox_count.load(Ordering::Relaxed);
+    let tooltip = match (paused, inbox) {
+        (true, 0) => "Drift — paused".to_owned(),
+        (true, count) => format!("Drift — paused · {count} to review"),
+        (false, 0) => "Drift".to_owned(),
+        (false, count) => format!("Drift — {count} to review"),
+    };
+    if let Some(tray) = app.tray_by_id(TRAY_ID)
+        && let Err(err) = tray.set_tooltip(Some(tooltip))
+    {
+        tracing::warn!(error = %err, "could not update the tray tooltip");
+    }
 }

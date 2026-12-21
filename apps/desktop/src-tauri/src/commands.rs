@@ -1,12 +1,43 @@
+use std::fs;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 
-use drift_core::{AppStatus, InboxItem, WatchedFolder};
+use drift_core::{AppStatus, FiledFile, InboxItem, RulesState, STARTER_RULES_TOML, WatchedFolder};
 use tauri::{AppHandle, Manager};
+use tauri_plugin_opener::OpenerExt;
 
 use crate::palette;
 use crate::state::{self, AppState};
 
 const STARTING: &str = "Drift is still starting";
+
+/// Writes a starter `rules.toml` when none exists yet. The file is written to a temp name
+/// and renamed so the rules watcher never observes a half-written file. Returns whether a
+/// new file was created.
+pub(crate) fn ensure_starter_rules(path: &Path) -> std::io::Result<bool> {
+    if path.exists() {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("toml.tmp");
+    fs::write(&tmp, STARTER_RULES_TOML)?;
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(true),
+        // Another writer got there first; that file wins.
+        Err(_) if path.exists() => {
+            let _ = fs::remove_file(&tmp);
+            Ok(false)
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            Err(err)
+        }
+    }
+}
 
 /// Snapshot of the app state, fetched by the palette on mount.
 #[tauri::command]
@@ -14,7 +45,7 @@ pub fn get_status(app: AppHandle) -> AppStatus {
     state::status(&app)
 }
 
-/// Complete inbox snapshot, newest first.
+/// Complete inbox snapshot, newest first, with current rule suggestions attached.
 #[tauri::command]
 pub async fn get_inbox(app: AppHandle) -> Result<Vec<InboxItem>, String> {
     let state = app.state::<AppState>();
@@ -45,6 +76,98 @@ pub async fn remove_watch_folder(app: AppHandle, id: i64) -> Result<(), String> 
     let state = app.state::<AppState>();
     let library = state.library.get().ok_or(STARTING)?;
     library.remove_folder(id).map_err(|err| err.to_string())
+}
+
+/// Active rules in evaluation order, plus the last load error if there is one.
+#[tauri::command]
+pub async fn get_rules(app: AppHandle) -> Result<RulesState, String> {
+    let state = app.state::<AppState>();
+    let library = state.library.get().ok_or(STARTING)?;
+    library.rules().map_err(|err| err.to_string())
+}
+
+/// Re-reads `rules.toml` right away; saving the file already triggers a hot reload.
+#[tauri::command]
+pub async fn reload_rules(app: AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let library = state.library.get().ok_or(STARTING)?;
+    library.reload_rules().map_err(|err| err.to_string())
+}
+
+/// Files a pending item using its current suggestion. The move is journaled and can be
+/// reversed with `undo_move`.
+#[tauri::command]
+pub async fn approve_file(app: AppHandle, id: i64) -> Result<FiledFile, String> {
+    let state = app.state::<AppState>();
+    let library = state.library.get().ok_or(STARTING)?;
+    library.approve_file(id).map_err(|err| err.to_string())
+}
+
+/// Drops a pending item from the inbox without touching the file.
+#[tauri::command]
+pub async fn ignore_file(app: AppHandle, id: i64) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let library = state.library.get().ok_or(STARTING)?;
+    library.ignore_file(id).map_err(|err| err.to_string())
+}
+
+/// Moves a previously filed file back into its folder and restores it to the inbox.
+#[tauri::command]
+pub async fn undo_move(app: AppHandle, operation_id: i64) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let library = state.library.get().ok_or(STARTING)?;
+    library
+        .undo_move(operation_id)
+        .map_err(|err| err.to_string())
+}
+
+/// Opens a pending inbox item with the OS default application.
+#[tauri::command]
+pub async fn open_inbox_file(app: AppHandle, id: i64) -> Result<(), String> {
+    let path = pending_file_path(&app, id)?;
+    app.opener()
+        .open_path(path, None::<&str>)
+        .map_err(|err| format!("Could not open the file: {err}"))
+}
+
+/// Reveals a pending inbox item in the OS file manager.
+#[tauri::command]
+pub async fn reveal_inbox_file(app: AppHandle, id: i64) -> Result<(), String> {
+    let path = pending_file_path(&app, id)?;
+    app.opener()
+        .reveal_item_in_dir(Path::new(&path))
+        .map_err(|err| format!("Could not reveal the file: {err}"))
+}
+
+fn pending_file_path(app: &AppHandle, id: i64) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let library = state.library.get().ok_or(STARTING)?;
+    library.file_path(id).map_err(|err| err.to_string())
+}
+
+/// Opens `rules.toml` in the default editor, creating the starter file first if needed.
+#[tauri::command]
+pub async fn open_rules_file(app: AppHandle) -> Result<(), String> {
+    let path = app.state::<AppState>().rules_file.clone();
+    ensure_starter_rules(&path).map_err(|err| format!("Could not create rules.toml: {err}"))?;
+    app.opener()
+        .open_path(path.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|err| {
+            format!(
+                "Could not open `{}`: {err}. You can open that file in any editor.",
+                path.display()
+            )
+        })
+}
+
+/// Reveals `rules.toml` in the OS file manager, creating the starter file if needed.
+#[tauri::command]
+pub async fn reveal_rules_file(app: AppHandle) -> Result<(), String> {
+    let path = app.state::<AppState>().rules_file.clone();
+    ensure_starter_rules(&path).map_err(|err| format!("Could not create rules.toml: {err}"))?;
+    app.opener()
+        .reveal_item_in_dir(Path::new(&path))
+        .map_err(|err| format!("Could not reveal rules.toml: {err}"))
 }
 
 /// Hides the palette (Esc key, or the footer's Close hint).

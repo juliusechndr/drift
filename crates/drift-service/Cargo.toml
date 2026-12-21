@@ -6,11 +6,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+chrono.workspace = true
 drift-core.workspace = true
 drift-platform.workspace = true
 drift-store.workspace = true
 dunce.workspace = true
 notify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

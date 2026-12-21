@@ -1,9 +1,9 @@
 //! Headless orchestration for Drift.
 //!
-//! A single engine thread owns the SQLite store, the OS filesystem watcher, and all
-//! timing state. The desktop app talks to it through [`Library`], a small handle that
-//! sends commands and waits for replies, and receives [`Change`] notifications through
-//! a callback so it can update the tray and palette.
+//! A single engine thread owns the SQLite store, the OS filesystem watcher, the active
+//! rule set, and all timing state. The desktop app talks to it through [`Library`], a
+//! small handle that sends commands and waits for replies, and receives [`Change`]
+//! notifications through a callback so it can update the tray and palette.
 
 mod engine;
 
@@ -14,16 +14,18 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 
-use drift_core::{InboxItem, WatchedFolder};
+use drift_core::{FiledFile, InboxItem, RulesState, WatchedFolder};
+use drift_platform::PlatformError;
 use drift_store::{Store, StoreError};
 use thiserror::Error;
 
-/// A one-shot notification for the UI. `inbox` and `folders` carry fresh, complete
-/// snapshots when that list changed; the counts are always accurate.
+/// A one-shot notification for the UI. Each list carries a fresh, complete snapshot when
+/// it changed; the counts are always accurate after a change callback.
 #[derive(Debug, Clone)]
 pub struct Change {
     pub inbox: Option<Vec<InboxItem>>,
     pub folders: Option<Vec<WatchedFolder>>,
+    pub rules: Option<RulesState>,
     pub inbox_count: usize,
     pub folder_count: usize,
 }
@@ -40,6 +42,23 @@ pub enum ServiceError {
     AlreadyWatched { path: String },
     #[error("folder {id} is not watched")]
     FolderNotFound { id: i64 },
+    #[error("could not determine the home directory: {0}")]
+    HomeDirectory(#[source] PlatformError),
+    #[error("that file is no longer in the inbox")]
+    FileNotInInbox,
+    #[error("`{name}` is no longer in its watched folder")]
+    SourceMissing { name: String },
+    #[error("no rule matches `{name}` yet")]
+    NoMatchingRule { name: String },
+    #[error("could not {action} `{path}`: {source}")]
+    Io {
+        action: &'static str,
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("the move can no longer be undone: {reason}")]
+    UndoUnavailable { reason: String },
     #[error("the background service is no longer running")]
     EngineStopped,
     #[error("could not start the background engine thread: {0}")]
@@ -68,6 +87,28 @@ pub(crate) enum Command {
         paused: bool,
         reply: Reply<()>,
     },
+    Rules {
+        reply: Reply<RulesState>,
+    },
+    ReloadRules {
+        reply: Reply<()>,
+    },
+    ApproveFile {
+        id: i64,
+        reply: Reply<FiledFile>,
+    },
+    IgnoreFile {
+        id: i64,
+        reply: Reply<()>,
+    },
+    UndoMove {
+        operation_id: i64,
+        reply: Reply<()>,
+    },
+    FilePath {
+        id: i64,
+        reply: Reply<String>,
+    },
     Shutdown,
 }
 
@@ -86,17 +127,20 @@ pub struct Library {
 
 impl Library {
     /// Starts the engine on `store` and returns immediately; startup reconciliation runs
-    /// on the engine thread. `on_change` is called from that thread whenever the inbox or
-    /// watched folders change, including an initial snapshot once startup finishes.
+    /// on the engine thread. `rules_file` is watched for edits and re-read as it changes.
+    /// `on_change` is called from the engine thread whenever the inbox, watched folders,
+    /// or rules change, including an initial snapshot once startup finishes.
     ///
     /// When `paused` is true, no new files are analyzed until [`Library::set_paused`]
     /// resumes; files that arrived in the meantime are picked up by the resume reconcile.
     pub fn spawn(
         store: Store,
         config: ServiceConfig,
+        rules_file: impl Into<PathBuf>,
         paused: bool,
         on_change: impl Fn(Change) + Send + Sync + 'static,
     ) -> Result<Self, ServiceError> {
+        let home = drift_platform::home_dir().map_err(ServiceError::HomeDirectory)?;
         let (tx, rx) = mpsc::channel();
         let watcher_tx = tx.clone();
         let watcher =
@@ -109,7 +153,15 @@ impl Library {
                 Err(err) => tracing::warn!(error = %err, "filesystem watcher reported an error"),
             })?;
 
-        let engine = engine::Engine::new(store, config, Arc::new(on_change), watcher, paused);
+        let engine = engine::Engine::new(
+            store,
+            config,
+            rules_file.into(),
+            home,
+            Arc::new(on_change),
+            watcher,
+            paused,
+        );
         let join = thread::Builder::new()
             .name("drift-engine".to_owned())
             .spawn(move || engine.run(rx))
@@ -139,6 +191,7 @@ impl Library {
         self.call(|reply| Command::Folders { reply })
     }
 
+    /// The inbox, newest first, with the current rule suggestion attached to each item.
     pub fn inbox(&self) -> Result<Vec<InboxItem>, ServiceError> {
         self.call(|reply| Command::Inbox { reply })
     }
@@ -147,6 +200,42 @@ impl Library {
     /// reconciliation, so files that arrived while paused appear without being lost.
     pub fn set_paused(&self, paused: bool) -> Result<(), ServiceError> {
         self.call(|reply| Command::SetPaused { paused, reply })
+    }
+
+    /// Active rules, in evaluation order, plus the last load error if one exists.
+    pub fn rules(&self) -> Result<RulesState, ServiceError> {
+        self.call(|reply| Command::Rules { reply })
+    }
+
+    /// Re-reads `rules.toml` immediately. Edits are also picked up automatically.
+    pub fn reload_rules(&self) -> Result<(), ServiceError> {
+        self.call(|reply| Command::ReloadRules { reply })
+    }
+
+    /// Files a pending item using its current rule suggestion. The move is journaled so
+    /// [`Library::undo_move`] can restore it; the returned [`FiledFile`] carries the
+    /// journal entry's operation id.
+    pub fn approve_file(&self, id: i64) -> Result<FiledFile, ServiceError> {
+        self.call(|reply| Command::ApproveFile { id, reply })
+    }
+
+    /// Drops a pending item from the inbox without touching the file on disk.
+    pub fn ignore_file(&self, id: i64) -> Result<(), ServiceError> {
+        self.call(|reply| Command::IgnoreFile { id, reply })
+    }
+
+    /// Moves a previously filed file back to its watched folder and restores it to the
+    /// inbox as pending.
+    pub fn undo_move(&self, operation_id: i64) -> Result<(), ServiceError> {
+        self.call(|reply| Command::UndoMove {
+            operation_id,
+            reply,
+        })
+    }
+
+    /// Absolute path of a pending inbox item, used for open/reveal.
+    pub fn file_path(&self, id: i64) -> Result<String, ServiceError> {
+        self.call(|reply| Command::FilePath { id, reply })
     }
 
     fn call<T>(&self, make: impl FnOnce(Reply<T>) -> Command) -> Result<T, ServiceError> {

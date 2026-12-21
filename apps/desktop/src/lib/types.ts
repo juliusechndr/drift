@@ -31,6 +31,18 @@ export type FileKind =
   | "code"
   | "other";
 
+/** Mirrors `drift_core::SuggestionView`: the current rule match for a pending file. */
+export interface SuggestionView {
+  ruleName: string;
+  priority: number;
+  destinationDir: string;
+  /** Destination with the home directory shortened to `~`. */
+  destinationDisplay: string;
+  /** Final file name at the destination, including any ` (1)` collision suffix. */
+  suggestedName: string;
+  renamed: boolean;
+}
+
 /** Mirrors `drift_core::InboxItem`: a finished file waiting in the inbox. */
 export interface InboxItem {
   id: number;
@@ -45,6 +57,8 @@ export interface InboxItem {
   detectedAtMs: number;
   /** Last modification time from the filesystem. */
   modifiedAtMs: number;
+  /** Current best rule match, or null when no rule applies. */
+  suggestion: SuggestionView | null;
 }
 
 /** Mirrors `drift_core::WatchedFolder`. */
@@ -56,6 +70,39 @@ export interface WatchedFolder {
   /** True when the folder is no longer reachable on disk. */
   missing: boolean;
 }
+
+/** Mirrors `drift_core::FiledFile`: where an approved file went and its undo handle. */
+export interface FiledFile {
+  operationId: number;
+  originalName: string;
+  targetName: string;
+  destinationDir: string;
+  destinationDisplay: string;
+  targetPath: string;
+  ruleName: string;
+}
+
+/** Mirrors `drift_core::RuleSummary`. */
+export interface RuleSummary {
+  name: string;
+  priority: number;
+  description: string;
+  destination: string;
+  filename: string | null;
+}
+
+/** Mirrors `drift_core::RulesState`: active rules plus the last load error, if any. */
+export interface RulesState {
+  path: string;
+  rules: RuleSummary[];
+  error: string | null;
+}
+
+export const INITIAL_RULES: RulesState = {
+  path: "",
+  rules: [],
+  error: null,
+};
 
 export type StatusTone = "idle" | "active" | "paused" | "warn";
 

@@ -1,6 +1,15 @@
 # drift-core
 
-Platform-independent domain types for Drift: user settings, the status snapshot sent to
-the palette, watched-folder and inbox DTOs, `FileKind`, name tokenizing, ignored-name
-rules, and hotkey validation/formatting. Rules, suggestions, and planning join this crate
-from M2 onward. No Tauri, SQLite, or OS APIs belong here.
+Platform-independent domain types and rules for Drift:
+
+- Settings, status, inbox/folder/file DTOs (`InboxItem`, `SuggestionView`, `FiledFile`,
+  `WatchedFolder`, `RulesState`, `RuleSummary`).
+- `FileKind`, extension helpers, name tokenizing, ignored-name rules.
+- The rule engine: TOML parsing with strict unknown-field checks, matcher compilation
+  (`ext`, `kind`, `name_regex`, `name_glob`, `size_min`/`size_max`), destination and
+  filename templates (`{{home}}`, `{{year}}`, `{{month}}`, `{{day}}`, `{{stem}}`,
+  `{{ext}}`, `{{rule}}`), priority ordering with declaration-order ties, platform-aware
+  destination validation, and human-readable rule summaries.
+- `STARTER_RULES_TOML`, the commented starter file written on first run.
+
+No Tauri, SQLite, or OS APIs belong in this crate.

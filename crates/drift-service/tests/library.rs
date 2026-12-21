@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use drift_core::{FileKind, InboxItem};
 use drift_service::{Change, Library, ServiceConfig, ServiceError};
-use drift_store::Store;
+use drift_store::{FileMetadata, NewFile, OPERATION_DONE, OPERATION_KIND_MOVE, Store};
+use serde_json::json;
 use tempfile::TempDir;
 
 const SETTLE: Duration = Duration::from_millis(400);
@@ -18,6 +19,7 @@ struct Fixture {
     _dir: TempDir,
     watch: PathBuf,
     db: PathBuf,
+    rules: PathBuf,
     config: ServiceConfig,
     events: Arc<Mutex<Vec<Change>>>,
 }
@@ -27,11 +29,14 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let watch = dir.path().join("watch");
         fs::create_dir_all(&watch).unwrap();
+        let config_dir = dir.path().join("config");
+        fs::create_dir_all(&config_dir).unwrap();
         let db = dir.path().join("state").join("drift.db");
         Self {
             _dir: dir,
             watch,
             db,
+            rules: config_dir.join("rules.toml"),
             config: ServiceConfig {
                 settle: SETTLE,
                 remove_grace: REMOVE_GRACE,
@@ -49,12 +54,23 @@ impl Fixture {
         self.watch.join(name)
     }
 
+    /// Writes `rules.toml`; the engine's file watcher picks it up.
+    fn write_rules(&self, source: &str) {
+        fs::write(&self.rules, source).unwrap();
+    }
+
     fn spawn(&self, paused: bool) -> Library {
         let store = Store::open(&self.db).unwrap();
         let events = Arc::clone(&self.events);
-        Library::spawn(store, self.config.clone(), paused, move |change| {
-            events.lock().unwrap().push(change);
-        })
+        Library::spawn(
+            store,
+            self.config.clone(),
+            &self.rules,
+            paused,
+            move |change| {
+                events.lock().unwrap().push(change);
+            },
+        )
         .unwrap()
     }
 
@@ -62,6 +78,19 @@ impl Fixture {
     fn idle(&self) {
         thread::sleep(SETTLE + REMOVE_GRACE + Duration::from_millis(250));
     }
+}
+
+/// Absolute path in forward-slash form, safe inside a TOML basic string on every platform.
+fn toml_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// A minimal one-rule file matching `ext` under the given rule name and destination.
+fn single_rule_toml(name: &str, priority: i32, ext: &str, destination: &Path) -> String {
+    format!(
+        "[[rules]]\nname = \"{name}\"\npriority = {priority}\nmatch = {{ ext = [\"{ext}\"] }}\ndestination = \"{}\"\n",
+        toml_path(destination)
+    )
 }
 
 fn inbox_names(library: &Library) -> Vec<String> {
@@ -331,4 +360,440 @@ fn starting_paused_keeps_existing_inbox_items_and_defers_new_files() {
     wait_for_file(&library, "during.txt");
     library.set_paused(true).unwrap();
     assert_eq!(inbox_names(&library), ["before.txt", "during.txt"]);
+}
+
+/// Name of the rule currently suggesting a destination for `name`, if any.
+fn suggestion_rule(library: &Library, name: &str) -> Option<String> {
+    library
+        .inbox()
+        .unwrap()
+        .into_iter()
+        .find(|item| item.name == name)
+        .and_then(|item| item.suggestion)
+        .map(|suggestion| suggestion.rule_name)
+}
+
+#[test]
+fn rules_drive_suggestions_and_approval_moves_with_undo() {
+    let fixture = Fixture::new();
+    let dest_root = fixture.root().join("Filed");
+    let invoices_dir = dest_root.join("Invoices");
+    let fallback_dir = dest_root.join("Other");
+    fixture.write_rules(&format!(
+        r#"
+[[rules]]
+name = "Invoices"
+priority = 100
+match = {{ ext = ["pdf"], name_regex = "(?i)invoice|receipt" }}
+destination = "{invoices}"
+filename = "{{{{stem}}}} - {{{{rule}}}}.{{{{ext}}}}"
+
+[[rules]]
+name = "Fallback PDF"
+priority = 10
+match = {{ ext = ["pdf"] }}
+destination = "{fallback}"
+"#,
+        invoices = toml_path(&invoices_dir),
+        fallback = toml_path(&fallback_dir),
+    ));
+
+    let library = fixture.spawn(false);
+    library.add_folder(&fixture.watch).unwrap();
+
+    // No rule matches text files: the item stays in the inbox with no suggestion.
+    fs::write(fixture.watch_path("notes.txt"), b"plain notes").unwrap();
+    let notes = wait_for_file(&library, "notes.txt");
+    assert!(notes.suggestion.is_none());
+    assert_eq!(library.file_path(notes.id).unwrap(), notes.path);
+    let error = library.approve_file(notes.id).unwrap_err();
+    assert!(
+        matches!(error, ServiceError::NoMatchingRule { .. }),
+        "unexpected error: {error}"
+    );
+    assert!(
+        library
+            .inbox()
+            .unwrap()
+            .iter()
+            .any(|item| item.name == "notes.txt")
+    );
+
+    // A receipt PDF gets the highest-priority rule's suggestion, including its filename template.
+    fs::write(
+        fixture.watch_path("ACME Receipt 2026.pdf"),
+        b"receipt bytes",
+    )
+    .unwrap();
+    let receipt = wait_for_file(&library, "ACME Receipt 2026.pdf");
+    let suggestion = receipt
+        .suggestion
+        .clone()
+        .expect("invoice rule should match");
+    assert_eq!(suggestion.rule_name, "Invoices");
+    assert_eq!(suggestion.priority, 100);
+    assert_eq!(PathBuf::from(&suggestion.destination_dir), invoices_dir);
+    assert_eq!(
+        suggestion.suggested_name,
+        "ACME Receipt 2026 - Invoices.pdf"
+    );
+    assert!(suggestion.renamed);
+    assert!(!suggestion.destination_display.is_empty());
+
+    let filed = library.approve_file(receipt.id).unwrap();
+    assert_eq!(filed.original_name, "ACME Receipt 2026.pdf");
+    assert_eq!(filed.target_name, "ACME Receipt 2026 - Invoices.pdf");
+    assert_eq!(filed.rule_name, "Invoices");
+    assert_eq!(PathBuf::from(&filed.destination_dir), invoices_dir);
+    let target = PathBuf::from(&filed.target_path);
+    assert_eq!(
+        target,
+        invoices_dir.join("ACME Receipt 2026 - Invoices.pdf")
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"receipt bytes");
+    assert!(!fixture.watch_path("ACME Receipt 2026.pdf").exists());
+    assert!(!inbox_names(&library).contains(&"ACME Receipt 2026.pdf".to_owned()));
+    assert!(matches!(
+        library.file_path(receipt.id),
+        Err(ServiceError::FileNotInInbox)
+    ));
+    assert!(matches!(
+        library.approve_file(receipt.id),
+        Err(ServiceError::FileNotInInbox)
+    ));
+
+    // Undo moves the file back, restores the inbox item, and removes the folders it created.
+    library.undo_move(filed.operation_id).unwrap();
+    assert!(fixture.watch_path("ACME Receipt 2026.pdf").exists());
+    assert!(!target.exists());
+    assert!(
+        !invoices_dir.exists(),
+        "created destination folders are cleaned up on undo"
+    );
+    let restored = wait_for_file(&library, "ACME Receipt 2026.pdf");
+    assert_eq!(restored.detected_at_ms, receipt.detected_at_ms);
+    assert_eq!(
+        restored.suggestion.as_ref().map(|s| s.rule_name.as_str()),
+        Some("Invoices")
+    );
+    assert!(matches!(
+        library.undo_move(filed.operation_id),
+        Err(ServiceError::UndoUnavailable { .. })
+    ));
+
+    // Collision: an existing file with the planned name forces a "(1)" suffix.
+    fs::create_dir_all(&fallback_dir).unwrap();
+    fs::write(fallback_dir.join("Other.pdf"), b"existing file").unwrap();
+    fs::write(fixture.watch_path("Other.pdf"), b"other bytes").unwrap();
+    let other = wait_for_file(&library, "Other.pdf");
+    let other_suggestion = other
+        .suggestion
+        .clone()
+        .expect("fallback rule should match");
+    assert_eq!(other_suggestion.rule_name, "Fallback PDF");
+    assert_eq!(other_suggestion.priority, 10);
+    assert_eq!(
+        PathBuf::from(&other_suggestion.destination_dir),
+        fallback_dir
+    );
+    assert_eq!(other_suggestion.suggested_name, "Other (1).pdf");
+    assert!(other_suggestion.renamed);
+
+    let filed_other = library.approve_file(other.id).unwrap();
+    assert_eq!(filed_other.target_name, "Other (1).pdf");
+    assert_eq!(
+        PathBuf::from(&filed_other.target_path),
+        fallback_dir.join("Other (1).pdf")
+    );
+    assert_eq!(
+        fs::read(fallback_dir.join("Other (1).pdf")).unwrap(),
+        b"other bytes"
+    );
+    assert_eq!(
+        fs::read(fallback_dir.join("Other.pdf")).unwrap(),
+        b"existing file"
+    );
+    library.undo_move(filed_other.operation_id).unwrap();
+    assert!(!fallback_dir.join("Other (1).pdf").exists());
+    assert_eq!(
+        fs::read(fallback_dir.join("Other.pdf")).unwrap(),
+        b"existing file"
+    );
+    assert!(fixture.watch_path("Other.pdf").exists());
+    let _restored_other = wait_for_file(&library, "Other.pdf");
+
+    // Ignore removes the item from the inbox but leaves the file on disk.
+    library.ignore_file(notes.id).unwrap();
+    assert!(!inbox_names(&library).contains(&"notes.txt".to_owned()));
+    assert!(fixture.watch_path("notes.txt").exists());
+    assert!(matches!(
+        library.ignore_file(notes.id),
+        Err(ServiceError::FileNotInInbox)
+    ));
+    assert!(matches!(
+        library.approve_file(999_999),
+        Err(ServiceError::FileNotInInbox)
+    ));
+}
+
+#[test]
+fn rules_hot_reload_to_new_rule_keeps_last_good_on_error_and_recovers() {
+    let fixture = Fixture::new();
+    let dest_a = fixture.root().join("A");
+    let dest_b = fixture.root().join("B");
+    let dest_c = fixture.root().join("C");
+    fixture.write_rules(&single_rule_toml("Alpha", 10, "txt", &dest_a));
+
+    let library = fixture.spawn(false);
+    library.add_folder(&fixture.watch).unwrap();
+    fs::write(fixture.watch_path("sample.txt"), b"hello").unwrap();
+    let item = wait_for_file(&library, "sample.txt");
+    assert_eq!(
+        item.suggestion.as_ref().map(|s| s.rule_name.as_str()),
+        Some("Alpha")
+    );
+    let state = library.rules().unwrap();
+    assert_eq!(state.rules.len(), 1);
+    assert_eq!(state.rules[0].name, "Alpha");
+    assert_eq!(state.rules[0].description, "extension: txt");
+    assert!(state.error.is_none());
+    assert!(state.path.ends_with("rules.toml"));
+
+    // Valid edit: picked up without calling reload, and the pending suggestion updates.
+    fixture.write_rules(&single_rule_toml("Beta", 20, "txt", &dest_b));
+    wait_until("Beta to load via hot reload", || {
+        let state = library.rules().unwrap();
+        (state.error.is_none()
+            && state.rules.first().map(|rule| rule.name.as_str()) == Some("Beta"))
+        .then_some(())
+    });
+    wait_until("sample.txt suggestion to become Beta", || {
+        suggestion_rule(&library, "sample.txt")
+            .filter(|name| name == "Beta")
+            .map(|_| ())
+    });
+    assert_eq!(
+        PathBuf::from(
+            library.inbox().unwrap()[0]
+                .suggestion
+                .as_ref()
+                .unwrap()
+                .destination_dir
+                .clone()
+        ),
+        dest_b
+    );
+
+    // Broken edit: error shown, previous rules stay active, item still suggests Beta.
+    fixture.write_rules(
+        "[[rules]]\nname = \"Broken\"\nmatch = { name_regex = \"(\" }\ndestination = \"/tmp/x\"\n",
+    );
+    wait_until("rules error to appear", || {
+        library
+            .rules()
+            .unwrap()
+            .error
+            .filter(|err| err.contains("invalid name_regex"))
+            .map(|_| ())
+    });
+    let state = library.rules().unwrap();
+    assert_eq!(state.rules.len(), 1);
+    assert_eq!(state.rules[0].name, "Beta");
+    let item = wait_for_file(&library, "sample.txt");
+    assert_eq!(
+        item.suggestion.as_ref().map(|s| s.rule_name.as_str()),
+        Some("Beta")
+    );
+    assert_eq!(
+        PathBuf::from(item.suggestion.unwrap().destination_dir),
+        dest_b
+    );
+
+    // Manual reload reports the same error and still keeps Beta.
+    library.reload_rules().unwrap();
+    let state = library.rules().unwrap();
+    assert!(state.error.is_some());
+    assert_eq!(state.rules[0].name, "Beta");
+
+    // Fixing the file clears the error and updates the suggestion.
+    fixture.write_rules(&single_rule_toml("Gamma", 30, "txt", &dest_c));
+    wait_until("Gamma to load", || {
+        let state = library.rules().unwrap();
+        (state.error.is_none()
+            && state.rules.first().map(|rule| rule.name.as_str()) == Some("Gamma"))
+        .then_some(())
+    });
+    wait_until("sample.txt suggestion to become Gamma", || {
+        suggestion_rule(&library, "sample.txt")
+            .filter(|name| name == "Gamma")
+            .map(|_| ())
+    });
+    assert_eq!(
+        PathBuf::from(
+            library.inbox().unwrap()[0]
+                .suggestion
+                .as_ref()
+                .unwrap()
+                .destination_dir
+                .clone()
+        ),
+        dest_c
+    );
+}
+
+#[test]
+fn broken_rules_at_startup_leave_no_rules_active_and_report_the_error() {
+    let fixture = Fixture::new();
+    fixture.write_rules(
+        "[[rules]]\nname = \"Broken\"\nmatch = { ext = [] }\ndestination = \"/tmp/x\"\n",
+    );
+    let library = fixture.spawn(false);
+    let state = library.rules().unwrap();
+    assert!(state.rules.is_empty());
+    assert!(
+        state
+            .error
+            .as_deref()
+            .is_some_and(|err| err.contains("ext must list at least one extension")),
+        "unexpected rules state: {state:?}"
+    );
+
+    library.add_folder(&fixture.watch).unwrap();
+    fs::write(fixture.watch_path("sample.txt"), b"hello").unwrap();
+    let item = wait_for_file(&library, "sample.txt");
+    assert!(item.suggestion.is_none());
+    assert!(matches!(
+        library.approve_file(item.id),
+        Err(ServiceError::NoMatchingRule { .. })
+    ));
+    assert!(fixture.watch_path("sample.txt").exists());
+
+    // Removing the broken file is a valid "no rules" state and clears the error.
+    fs::remove_file(&fixture.rules).unwrap();
+    wait_until("error to clear after removing rules.toml", || {
+        let state = library.rules().unwrap();
+        (state.error.is_none() && state.rules.is_empty()).then_some(())
+    });
+    assert_eq!(suggestion_rule(&library, "sample.txt"), None);
+}
+
+#[test]
+fn startup_recovery_finishes_completed_moves_and_discards_unstarted_ones() {
+    let fixture = Fixture::new();
+    // Create the watched folder row through the real API, then stop the engine.
+    let library = fixture.spawn(false);
+    library.add_folder(&fixture.watch).unwrap();
+    drop(library);
+
+    let moved_target_dir = fixture.root().join("Filed");
+    fs::create_dir_all(&moved_target_dir).unwrap();
+    let moved_target = moved_target_dir.join("moved.pdf");
+    fs::write(&moved_target, b"moved bytes").unwrap();
+    let moved_source = fixture.watch_path("moved.pdf"); // absent, as after a finished move
+
+    let unmoved_source = fixture.watch_path("unmoved.pdf");
+    fs::write(&unmoved_source, b"unmoved").unwrap();
+    let never_created_dest = fixture.root().join("EmptyDest");
+    fs::create_dir_all(&never_created_dest).unwrap();
+
+    let mut store = Store::open(&fixture.db).unwrap();
+    let folder = store.list_watched_folders().unwrap().remove(0);
+    let moved_file_id = store
+        .insert_pending_file(&NewFile {
+            folder_id: folder.id,
+            path: moved_source.to_string_lossy().into_owned(),
+            detected_at_ms: 100,
+            metadata: FileMetadata {
+                name: "moved.pdf".into(),
+                ext: "pdf".into(),
+                kind: FileKind::Document,
+                size_bytes: 11,
+                modified_at_ms: 90,
+                tokens: vec!["moved".into()],
+            },
+        })
+        .unwrap();
+    let unmoved_file_id = store
+        .insert_pending_file(&NewFile {
+            folder_id: folder.id,
+            path: unmoved_source.to_string_lossy().into_owned(),
+            detected_at_ms: 200,
+            metadata: FileMetadata {
+                name: "unmoved.pdf".into(),
+                ext: "pdf".into(),
+                kind: FileKind::Document,
+                size_bytes: 7,
+                modified_at_ms: 190,
+                tokens: vec!["unmoved".into()],
+            },
+        })
+        .unwrap();
+
+    let op1 = store
+        .insert_pending_operation(
+            OPERATION_KIND_MOVE,
+            &json!({
+                "fileId": moved_file_id,
+                "folderId": folder.id,
+                "from": moved_source.to_string_lossy(),
+                "to": moved_target.to_string_lossy(),
+                "createdDirs": [moved_target_dir.to_string_lossy()],
+                "ruleName": "Moves",
+                "name": "moved.pdf",
+                "ext": "pdf",
+                "kind": "document",
+                "sizeBytes": 11,
+                "modifiedAtMs": 90,
+                "tokens": ["moved"],
+                "detectedAtMs": 100
+            })
+            .to_string(),
+            150,
+        )
+        .unwrap();
+    let op2 = store
+        .insert_pending_operation(
+            OPERATION_KIND_MOVE,
+            &json!({
+                "fileId": unmoved_file_id,
+                "folderId": folder.id,
+                "from": unmoved_source.to_string_lossy(),
+                "to": never_created_dest.join("unmoved.pdf").to_string_lossy(),
+                "createdDirs": [never_created_dest.to_string_lossy()],
+                "ruleName": "Moves",
+                "name": "unmoved.pdf",
+                "ext": "pdf",
+                "kind": "document",
+                "sizeBytes": 7,
+                "modifiedAtMs": 190,
+                "tokens": ["unmoved"],
+                "detectedAtMs": 200
+            })
+            .to_string(),
+            250,
+        )
+        .unwrap();
+    drop(store);
+
+    let library = fixture.spawn(false);
+    fixture.idle();
+    assert_eq!(inbox_names(&library), ["unmoved.pdf"]);
+    assert!(
+        moved_target.exists(),
+        "a recovered completed move stays at its destination"
+    );
+    assert!(!moved_source.exists());
+    assert!(
+        !never_created_dest.exists(),
+        "empty folders from a move that never ran are cleaned up"
+    );
+
+    drop(library);
+    let store = Store::open(&fixture.db).unwrap();
+    let first = store.operation_by_id(op1).unwrap().unwrap();
+    assert_eq!(first.status, OPERATION_DONE);
+    assert!(first.completed_at_ms.is_some());
+    assert!(store.operation_by_id(op2).unwrap().is_none());
+    assert!(store.file_by_id(moved_file_id).unwrap().is_none());
+    assert!(store.file_by_id(unmoved_file_id).unwrap().is_some());
 }

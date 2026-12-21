@@ -63,6 +63,7 @@ fn run_app(paths: Paths) -> Result<(), Box<dyn std::error::Error>> {
             palette::show(app);
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
@@ -80,6 +81,15 @@ fn run_app(paths: Paths) -> Result<(), Box<dyn std::error::Error>> {
             commands::get_watched_folders,
             commands::add_watch_folder,
             commands::remove_watch_folder,
+            commands::get_rules,
+            commands::reload_rules,
+            commands::approve_file,
+            commands::ignore_file,
+            commands::undo_move,
+            commands::open_inbox_file,
+            commands::reveal_inbox_file,
+            commands::open_rules_file,
+            commands::reveal_rules_file,
             commands::hide_palette,
             commands::set_modal_open
         ])
@@ -127,6 +137,18 @@ fn setup(app: &mut tauri::App, paths: Paths) -> Result<(), Box<dyn std::error::E
         "opened state database"
     );
 
+    // First run gets a working starter rule set, created before the engine watches it.
+    let rules_file = paths.rules_file();
+    match commands::ensure_starter_rules(&rules_file) {
+        Ok(true) => tracing::info!(path = %rules_file.display(), "wrote starter rules.toml"),
+        Ok(false) => {}
+        Err(err) => tracing::warn!(
+            path = %rules_file.display(),
+            error = %err,
+            "could not write starter rules.toml; the Rules view can retry"
+        ),
+    }
+
     let pause_item = tray::build(app, settings.paused)?;
 
     // A syntactically invalid accelerator must not stop startup: fall back to the
@@ -155,6 +177,7 @@ fn setup(app: &mut tauri::App, paths: Paths) -> Result<(), Box<dyn std::error::E
         shortcut,
         hotkey_registered: AtomicBool::new(false),
         pause_item,
+        rules_file: rules_file.clone(),
         inbox_count: AtomicUsize::new(0),
         folder_count: AtomicUsize::new(0),
         modal_open: AtomicBool::new(false),
@@ -165,6 +188,7 @@ fn setup(app: &mut tauri::App, paths: Paths) -> Result<(), Box<dyn std::error::E
     let library = Library::spawn(
         store,
         ServiceConfig::default(),
+        &rules_file,
         initial_paused,
         move |change| state::apply_library_change(&callback_handle, change),
     )?;

@@ -1,5 +1,5 @@
 use drift_core::{FileKind, InboxItem};
-use rusqlite::{Row, params};
+use rusqlite::{Connection, Row, params};
 
 use crate::{Store, StoreError};
 
@@ -98,6 +98,30 @@ fn file_row_from_row(row: &Row<'_>) -> rusqlite::Result<FileRow> {
 const FILE_ROW_COLUMNS: &str = "id, folder_id, path, name, ext, kind, size_bytes, modified_at_ms, \
                                  tokens, state, detected_at_ms";
 
+/// Inserts a `pending` row using any connection or transaction. Shared with the operations
+/// repository so undoing a move can restore the inbox row atomically.
+pub(crate) fn insert_pending_row(conn: &Connection, file: &NewFile) -> rusqlite::Result<i64> {
+    let metadata = &file.metadata;
+    conn.execute(
+        "INSERT INTO files
+            (folder_id, path, name, ext, kind, size_bytes, modified_at_ms, tokens,
+             state, detected_at_ms, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?9)",
+        params![
+            file.folder_id,
+            file.path,
+            metadata.name,
+            metadata.ext,
+            metadata.kind.as_str(),
+            size_to_db(metadata.size_bytes),
+            metadata.modified_at_ms,
+            tokens_to_text(&metadata.tokens),
+            file.detected_at_ms,
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
 impl Store {
     /// Inserts already-present files as `baseline` rows in one transaction. Paths that
     /// are already tracked are skipped. Returns the number of rows inserted.
@@ -135,25 +159,7 @@ impl Store {
 
     /// Inserts a file into the inbox as `pending` and returns its row id.
     pub fn insert_pending_file(&mut self, file: &NewFile) -> Result<i64, StoreError> {
-        let metadata = &file.metadata;
-        self.conn.execute(
-            "INSERT INTO files
-                (folder_id, path, name, ext, kind, size_bytes, modified_at_ms, tokens,
-                 state, detected_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?9)",
-            params![
-                file.folder_id,
-                file.path,
-                metadata.name,
-                metadata.ext,
-                metadata.kind.as_str(),
-                size_to_db(metadata.size_bytes),
-                metadata.modified_at_ms,
-                tokens_to_text(&metadata.tokens),
-                file.detected_at_ms,
-            ],
-        )?;
-        Ok(self.conn.last_insert_rowid())
+        Ok(insert_pending_row(&self.conn, file)?)
     }
 
     /// Refreshes metadata for an existing row without changing its state or detection time.
@@ -201,6 +207,13 @@ impl Store {
         let sql = format!("SELECT {FILE_ROW_COLUMNS} FROM files WHERE path = ?1");
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let mut rows = stmt.query_map(params![path], file_row_from_row)?;
+        Ok(rows.next().transpose()?)
+    }
+
+    pub fn file_by_id(&self, id: i64) -> Result<Option<FileRow>, StoreError> {
+        let sql = format!("SELECT {FILE_ROW_COLUMNS} FROM files WHERE id = ?1");
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query_map(params![id], file_row_from_row)?;
         Ok(rows.next().transpose()?)
     }
 
@@ -255,6 +268,7 @@ impl Store {
                     size_bytes: size_from_db(row.get(7)?),
                     detected_at_ms: row.get(8)?,
                     modified_at_ms: row.get(9)?,
+                    suggestion: None,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

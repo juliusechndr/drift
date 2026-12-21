@@ -4,6 +4,13 @@ use directories::BaseDirs;
 
 use crate::PlatformError;
 
+/// The current user's home directory, used to expand `{{home}}` in rule templates.
+pub fn home_dir() -> Result<PathBuf, PlatformError> {
+    BaseDirs::new()
+        .map(|base| base.home_dir().to_path_buf())
+        .ok_or(PlatformError::NoHomeDir)
+}
+
 /// Resolved, per-user application directories.
 ///
 /// - Windows: config in `%APPDATA%\Drift`, data in `%LOCALAPPDATA%\Drift`.

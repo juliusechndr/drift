@@ -134,16 +134,27 @@ button {
 .topbar-right {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
 }
 
-.view-toggle {
+.view-tabs {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 2px;
+  height: 34px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.028);
+}
+
+.view-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   height: 28px;
-  padding: 0 9px 0 10px;
+  padding: 0 9px;
   border: 1px solid transparent;
   border-radius: 999px;
   color: var(--ink-muted);
@@ -153,25 +164,30 @@ button {
   white-space: nowrap;
   cursor: pointer;
   transition:
-    color 120ms ease,
-    background-color 120ms ease,
-    border-color 120ms ease;
+    color 130ms ease,
+    background-color 130ms ease,
+    border-color 130ms ease;
 }
 
-.view-toggle:hover {
+.view-tab:hover {
   color: var(--ink);
-  border-color: var(--line);
-  background: rgba(255, 255, 255, 0.05);
+  background: rgba(255, 255, 255, 0.045);
 }
 
-.view-toggle:focus-visible {
+.view-tab:focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 2px;
+  outline-offset: 1px;
 }
 
-.view-toggle svg {
-  width: 14px;
-  height: 14px;
+.view-tab.is-active {
+  color: #99f6e4;
+  border-color: rgba(45, 212, 191, 0.22);
+  background: var(--accent-soft);
+}
+
+.view-tab svg {
+  width: 13px;
+  height: 13px;
   flex: none;
   fill: none;
   stroke: currentColor;
@@ -180,17 +196,20 @@ button {
   stroke-linejoin: round;
 }
 
-.view-toggle .count {
-  display: inline-grid;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  place-items: center;
-  border-radius: 999px;
-  color: #cfe0dc;
-  background: rgba(255, 255, 255, 0.07);
+.view-tab .count {
   font-size: 11px;
   font-variant-numeric: tabular-nums;
+  color: inherit;
+  opacity: 0.72;
+}
+
+.tab-alert {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--rose);
+  box-shadow: 0 0 0 2px rgba(251, 113, 133, 0.18);
 }
 
 .status-pill {
@@ -274,14 +293,27 @@ button {
   gap: 8px;
   margin: 10px 14px 0;
   padding: 9px 11px;
-  border: 1px solid rgba(251, 113, 133, 0.25);
+  border: 1px solid var(--line-strong);
   border-radius: 11px;
-  color: #fecdd3;
-  background: rgba(251, 113, 133, 0.09);
+  color: #d7e6e2;
+  background: rgba(255, 255, 255, 0.045);
   font-size: 12.5px;
   line-height: 1.4;
+  overflow-wrap: anywhere;
   user-select: text;
   -webkit-user-select: text;
+}
+
+.notice[data-tone="error"] {
+  border-color: rgba(251, 113, 133, 0.25);
+  color: #fecdd3;
+  background: rgba(251, 113, 133, 0.09);
+}
+
+.notice[data-tone="success"] {
+  border-color: rgba(45, 212, 191, 0.22);
+  color: #99f6e4;
+  background: rgba(45, 212, 191, 0.09);
 }
 
 .notice svg {
@@ -382,13 +414,24 @@ button {
   list-style: none;
 }
 
+.inbox-list > li {
+  margin: 0;
+  padding: 0;
+}
+
 .file-row {
   display: flex;
+  width: 100%;
   align-items: center;
   gap: 12px;
   padding: 8px 10px;
   border: 1px solid transparent;
   border-radius: 13px;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
   animation: row-in 180ms ease-out both;
   transition:
     background-color 120ms ease,
@@ -398,6 +441,18 @@ button {
 .file-row:hover {
   border-color: rgba(255, 255, 255, 0.05);
   background: rgba(255, 255, 255, 0.035);
+}
+
+.file-row.is-selected,
+.file-row.is-selected:hover {
+  border-color: rgba(45, 212, 191, 0.28);
+  background: rgba(255, 255, 255, 0.065);
+  box-shadow: inset 0 0 0 1px rgba(45, 212, 191, 0.05);
+}
+
+.file-row:focus-visible {
+  outline: 2px solid rgba(94, 234, 212, 0.5);
+  outline-offset: 1px;
 }
 
 .file-icon {
@@ -453,7 +508,6 @@ button {
   flex-direction: column;
   gap: 3px;
   min-width: 0;
-  text-align: left;
 }
 
 .file-name {
@@ -482,36 +536,111 @@ button {
   color: var(--ink-faint);
 }
 
-.folder-chip {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 5px;
-  max-width: 128px;
-  height: 24px;
-  padding: 0 9px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
+.meta-folder {
+  max-width: 118px;
+  overflow: hidden;
   color: var(--ink-muted);
-  background: rgba(255, 255, 255, 0.03);
-  font-size: 11.5px;
+  text-overflow: ellipsis;
 }
 
-.folder-chip svg {
+/* Suggestion on the right side of a row */
+.suggestion {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  max-width: 214px;
+  min-width: 0;
+}
+
+.target-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid rgba(45, 212, 191, 0.18);
+  border-radius: 999px;
+  color: #99f6e4;
+  background: rgba(45, 212, 191, 0.08);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.target-pill svg {
   width: 12px;
   height: 12px;
   flex: none;
   fill: none;
   stroke: currentColor;
-  stroke-width: 1.9;
+  stroke-width: 2;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
-.folder-chip-text {
+.target-text {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.suggestion-note {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--ink-soft);
+  font-size: 11px;
+  line-height: 1.25;
+  text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.no-rule {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid rgba(251, 191, 36, 0.18);
+  border-radius: 999px;
+  color: #fcd34d;
+  background: rgba(251, 191, 36, 0.07);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+/* Keyboard shortcut strip under the inbox list */
+.action-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 13px;
+  height: 32px;
+  padding: 0 16px;
+  overflow: hidden;
+  border-top: 1px solid var(--line);
+  color: var(--ink-soft);
+  background: rgba(0, 0, 0, 0.1);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.action-hint {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+}
+
+.action-hint kbd {
+  padding: 2px 5px;
+  border-radius: 4px;
+  border-bottom-width: 1px;
+  color: #bfd3ce;
+  background: rgba(255, 255, 255, 0.05);
+  box-shadow: none;
+  font-size: 10px;
+  line-height: 1.15;
 }
 
 /* ── Folders view ───────────────────────────────────────── */
@@ -537,7 +666,8 @@ button {
   gap: 14px;
 }
 
-.folders-head h2 {
+.folders-head h2,
+.rules-title h2 {
   margin: 0 0 4px;
   color: #f0f7f5;
   font-size: 16px;
@@ -546,7 +676,8 @@ button {
   line-height: 1.25;
 }
 
-.folders-head p {
+.folders-head p,
+.rules-title p {
   margin: 0;
   color: var(--ink-muted);
   font-size: 12.5px;
@@ -655,6 +786,204 @@ button {
   line-height: 1.4;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* ── Rules view ─────────────────────────────────────────── */
+
+.rules-view {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.rules-head {
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.rules-title {
+  min-width: 0;
+}
+
+.rules-path {
+  display: block;
+  margin-top: 4px;
+  overflow: hidden;
+  color: var(--ink-soft);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.rules-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+
+.rules-error {
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  border: 1px solid rgba(251, 113, 133, 0.25);
+  border-radius: 12px;
+  color: #fecdd3;
+  background: rgba(251, 113, 133, 0.08);
+  font-size: 12.5px;
+  line-height: 1.45;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.rules-error svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin-top: 1px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.rules-error div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rules-error strong {
+  color: #ffe4e6;
+  font-weight: 620;
+}
+
+.rules-error span {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.rules-empty {
+  padding: 20px 4px;
+  color: var(--ink-muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.rules-empty p {
+  margin: 0;
+}
+
+.rules-empty code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: #cfe0dc;
+  background: rgba(255, 255, 255, 0.055);
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+
+.rule-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rule-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.022);
+}
+
+.rule-priority {
+  display: inline-grid;
+  flex: none;
+  min-width: 34px;
+  height: 22px;
+  margin-top: 1px;
+  padding: 0 7px;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  color: #cfe0dc;
+  background: rgba(255, 255, 255, 0.05);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.rule-info {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.rule-name-text {
+  color: #eef6f3;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.rule-description {
+  color: var(--ink-soft);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.rule-target {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: #99f6e4;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.rule-target svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.rule-destination {
+  overflow-wrap: anywhere;
+}
+
+.rule-filename {
+  color: var(--ink-soft);
 }
 
 /* ── Buttons ────────────────────────────────────────────── */

@@ -5,10 +5,15 @@
 
 pub mod files;
 pub mod items;
+pub mod rules;
 pub mod settings;
 pub mod status;
 
 pub use files::{FileKind, extension_of, is_ignored_name, tokenize_name};
-pub use items::{InboxItem, WatchedFolder};
+pub use items::{FiledFile, InboxItem, SuggestionView, WatchedFolder};
+pub use rules::{
+    RuleInput, RuleMatch, RuleSet, RuleSetError, RuleSummary, RulesState, STARTER_RULES_TOML,
+    TemplateContext, parse_rules,
+};
 pub use settings::{DEFAULT_HOTKEY, Settings, SettingsError, format_hotkey};
 pub use status::AppStatus;
