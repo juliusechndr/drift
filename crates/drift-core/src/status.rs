@@ -16,6 +16,8 @@ pub struct AppStatus {
     pub watched_folder_count: usize,
     /// Number of files waiting for a decision in the palette.
     pub inbox_count: usize,
+    /// True when the OS is configured to start Drift at login.
+    pub autostart_enabled: bool,
 }
 
 #[cfg(test)]
@@ -31,11 +33,13 @@ mod tests {
             hotkey_registered: true,
             watched_folder_count: 2,
             inbox_count: 3,
+            autostart_enabled: true,
         };
         let json = serde_json::to_value(&status).unwrap();
         assert_eq!(json["hotkeyLabel"], "Ctrl+Alt+D");
         assert_eq!(json["hotkeyRegistered"], true);
         assert_eq!(json["watchedFolderCount"], 2);
         assert_eq!(json["inboxCount"], 3);
+        assert_eq!(json["autostartEnabled"], true);
     }
 }

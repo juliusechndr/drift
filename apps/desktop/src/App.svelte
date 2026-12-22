@@ -4,29 +4,47 @@
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { open } from "@tauri-apps/plugin-dialog";
   import FileGlyph from "./lib/FileGlyph.svelte";
-  import { fileCaption, formatBytes, formatRelativeTime } from "./lib/format";
+  import { fileCaption, formatBytes, formatRelativeTime, historyAction } from "./lib/format";
   import {
     INITIAL_RULES,
     INITIAL_STATUS,
     describeStatus,
     type AppStatus,
     type FiledFile,
+    type HistoryEntry,
     type InboxItem,
     type RulesState,
+    type TrashedFile,
     type WatchedFolder,
   } from "./lib/types";
 
-  type View = "inbox" | "folders" | "rules";
+  type View = "inbox" | "folders" | "rules" | "history";
+
+  interface NoticeAction {
+    label: string;
+    title: string;
+    run: () => void | Promise<void>;
+  }
 
   interface Notice {
     tone: "error" | "success" | "info";
     text: string;
+    /** Optional follow-up button rendered inside the notice (e.g. "Always do this"). */
+    action?: NoticeAction;
+  }
+
+  /** A filing or trash from this session; Ctrl+Z reverses the newest one first. */
+  interface UndoEntry {
+    operationId: number;
+    originalName: string;
+    kind: "move" | "trash";
   }
 
   let status = $state<AppStatus>({ ...INITIAL_STATUS });
   let inbox = $state<InboxItem[]>([]);
   let folders = $state<WatchedFolder[]>([]);
   let rules = $state<RulesState>({ ...INITIAL_RULES, rules: [] });
+  let history = $state<HistoryEntry[]>([]);
   let loaded = $state(false);
   // Bumped on every `palette-shown`; keying the palette re-mounts it, so the entrance
   // animation replays and per-open view state starts fresh.
@@ -36,8 +54,9 @@
   let busy = $state(false);
   let removingId = $state<number | null>(null);
   let actionBusy = $state(false);
-  // Files approved during this session, newest last; Ctrl+Z undoes them in reverse.
-  let undoStack = $state<FiledFile[]>([]);
+  let autostartBusy = $state(false);
+  // Filings and trashes from this session, newest last; Ctrl+Z undoes them in reverse.
+  let undoStack = $state<UndoEntry[]>([]);
   let selectedIndex = $state(0);
   let now = $state(Date.now());
 
@@ -78,16 +97,18 @@
 
   async function refreshAll() {
     try {
-      const [nextStatus, nextInbox, nextFolders, nextRules] = await Promise.all([
+      const [nextStatus, nextInbox, nextFolders, nextRules, nextHistory] = await Promise.all([
         invoke<AppStatus>("get_status"),
         invoke<InboxItem[]>("get_inbox"),
         invoke<WatchedFolder[]>("get_watched_folders"),
         invoke<RulesState>("get_rules"),
+        invoke<HistoryEntry[]>("get_history"),
       ]);
       status = nextStatus;
       inbox = nextInbox;
       folders = nextFolders;
       rules = nextRules;
+      history = nextHistory;
       loaded = true;
       clampSelection();
       now = Date.now();
@@ -110,13 +131,13 @@
    * Opens the native folder picker. The backend suppresses click-away hiding while the
    * dialog is open (`set_modal_open`) and refocuses the palette when it closes.
    */
-  async function chooseFolder(): Promise<string | null> {
+  async function pickFolder(title: string): Promise<string | null> {
     await invoke("set_modal_open", { open: true });
     try {
       const picked = await open({
         directory: true,
         multiple: false,
-        title: "Choose a folder to watch",
+        title,
       });
       return typeof picked === "string" ? picked : null;
     } finally {
@@ -129,7 +150,7 @@
     notice = null;
     busy = true;
     try {
-      const path = await chooseFolder();
+      const path = await pickFolder("Choose a folder to watch");
       if (path === null) return;
       await invoke<WatchedFolder>("add_watch_folder", { path });
       now = Date.now();
@@ -217,12 +238,25 @@
       : `Filed “${filed.originalName}” → ${filed.destinationDisplay}`;
   }
 
+  function rememberUndo(filed: { operationId: number; originalName: string }, kind: UndoEntry["kind"]) {
+    undoStack = [
+      ...undoStack,
+      { operationId: filed.operationId, originalName: filed.originalName, kind },
+    ];
+  }
+
+  function undoTarget(entry: UndoEntry): string {
+    return entry.kind === "trash"
+      ? `Restored “${entry.originalName}” from the Trash.`
+      : `Restored “${entry.originalName}” to its folder.`;
+  }
+
   async function approveItem(item: InboxItem | null) {
     if (actionBusy || busy || !item) return;
     if (!item.suggestion) {
       notice = {
         tone: "info",
-        text: `No rule matches “${item.name}” yet. Add one in Rules.`,
+        text: `No rule matches “${item.name}” yet. Press e to choose a folder, or add a rule in Rules.`,
       };
       return;
     }
@@ -230,8 +264,74 @@
     actionBusy = true;
     try {
       const filed = await invoke<FiledFile>("approve_file", { id: item.id });
-      undoStack = [...undoStack, filed];
+      rememberUndo(filed, "move");
       notice = { tone: "success", text: filedMessage(filed) };
+    } catch (err) {
+      notice = { tone: "error", text: errorText(err) };
+    } finally {
+      actionBusy = false;
+    }
+  }
+
+  /** Manual destination picker: choose a folder, move the file there, offer to learn a rule. */
+  async function chooseWhere(item: InboxItem | null) {
+    if (actionBusy || busy || !item) return;
+    notice = null;
+    actionBusy = true;
+    try {
+      const destination = await pickFolder(`File “${item.name}” to…`);
+      if (destination === null) return;
+      const filed = await invoke<FiledFile>("file_to_folder", { id: item.id, destination });
+      rememberUndo(filed, "move");
+      const filter = item.ext ? `a rule for .${item.ext} files` : "a rule for this kind of file";
+      notice = {
+        tone: "success",
+        text: filedMessage(filed),
+        action: {
+          label: "Always do this",
+          title: `Add ${filter} pointing to ${filed.destinationDisplay}`,
+          run: () => learnRule(filed),
+        },
+      };
+    } catch (err) {
+      notice = { tone: "error", text: errorText(err) };
+    } finally {
+      actionBusy = false;
+    }
+  }
+
+  /** Turns a manual filing into a persistent rule via "Always do this". */
+  async function learnRule(filed: FiledFile) {
+    if (actionBusy || busy) return;
+    actionBusy = true;
+    try {
+      const ruleName = await invoke<string>("learn_rule_from_operation", {
+        operationId: filed.operationId,
+      });
+      const about = filed.originalName.includes(".")
+        ? `new ${filed.originalName.slice(filed.originalName.lastIndexOf("."))} files`
+        : "similar files";
+      notice = {
+        tone: "success",
+        text: `Added rule “${ruleName}”. ${about[0].toUpperCase()}${about.slice(1)} will be suggested to ${filed.destinationDisplay}.`,
+      };
+    } catch (err) {
+      notice = { tone: "error", text: errorText(err) };
+    } finally {
+      actionBusy = false;
+      blurActive();
+    }
+  }
+
+  /** Moves a pending file to the OS recycle bin; Ctrl+Z or History can bring it back. */
+  async function trashItem(item: InboxItem | null) {
+    if (actionBusy || busy || !item) return;
+    notice = null;
+    actionBusy = true;
+    try {
+      const trashed = await invoke<TrashedFile>("trash_file", { id: item.id });
+      rememberUndo(trashed, "trash");
+      notice = { tone: "info", text: `Moved “${trashed.originalName}” to the Trash.` };
     } catch (err) {
       notice = { tone: "error", text: errorText(err) };
     } finally {
@@ -255,21 +355,67 @@
 
   async function undoLast() {
     if (actionBusy || busy) return;
-    const filed = undoStack[undoStack.length - 1];
-    if (!filed) {
+    const entry = undoStack[undoStack.length - 1];
+    if (!entry) {
       notice = { tone: "info", text: "Nothing to undo in this session." };
       return;
     }
     notice = null;
     actionBusy = true;
     try {
-      await invoke("undo_move", { operationId: filed.operationId });
+      await invoke("undo_operation", { operationId: entry.operationId });
       undoStack = undoStack.slice(0, -1);
-      notice = { tone: "success", text: `Restored “${filed.originalName}” to its folder.` };
+      notice = { tone: "success", text: undoTarget(entry) };
     } catch (err) {
       notice = { tone: "error", text: errorText(err) };
     } finally {
       actionBusy = false;
+    }
+  }
+
+  /** Undo a completed move or trash straight from the History view. */
+  async function undoHistoryEntry(entry: HistoryEntry) {
+    if (actionBusy || busy) return;
+    notice = null;
+    actionBusy = true;
+    try {
+      await invoke("undo_operation", { operationId: entry.id });
+      undoStack = undoStack.filter((item) => item.operationId !== entry.id);
+      notice = {
+        tone: "success",
+        text:
+          entry.kind === "trash"
+            ? `Restored “${entry.fileName}” from the Trash.`
+            : `Restored “${entry.fileName}” to its folder.`,
+      };
+    } catch (err) {
+      notice = { tone: "error", text: errorText(err) };
+    } finally {
+      actionBusy = false;
+      blurActive();
+    }
+  }
+
+  /** Double-click: approve when there is a suggestion, otherwise open the folder picker. */
+  function activateItem(item: InboxItem) {
+    if (item.suggestion) {
+      void approveItem(item);
+    } else {
+      void chooseWhere(item);
+    }
+  }
+
+  async function toggleAutostart() {
+    if (autostartBusy || busy) return;
+    notice = null;
+    autostartBusy = true;
+    try {
+      await invoke("set_autostart", { enabled: !status.autostartEnabled });
+    } catch (err) {
+      notice = { tone: "error", text: errorText(err) };
+    } finally {
+      autostartBusy = false;
+      blurActive();
     }
   }
 
@@ -312,6 +458,9 @@
           }),
           listen<RulesState>("rules-changed", (event) => {
             rules = event.payload;
+          }),
+          listen<HistoryEntry[]>("history-changed", (event) => {
+            history = event.payload;
           }),
           listen("palette-shown", () => {
             showCount += 1;
@@ -363,6 +512,21 @@
         if (!event.repeat) void undoLast();
         return;
       }
+      // 1–4 switch views from anywhere; the footer/tab titles document them.
+      if (!mod && !event.altKey && !event.repeat) {
+        const tabs: Record<string, View> = {
+          "1": "inbox",
+          "2": "folders",
+          "3": "rules",
+          "4": "history",
+        };
+        const next = tabs[event.key];
+        if (next) {
+          event.preventDefault();
+          setView(next);
+          return;
+        }
+      }
       if (mod || event.altKey || event.repeat || view !== "inbox") return;
 
       switch (event.key) {
@@ -379,6 +543,15 @@
         case "Enter":
           event.preventDefault();
           void approveItem(selected);
+          break;
+        case "e":
+        case "E":
+          event.preventDefault();
+          void chooseWhere(selected);
+          break;
+        case "Delete":
+          event.preventDefault();
+          void trashItem(selected);
           break;
         case "i":
         case "I":
@@ -436,7 +609,7 @@
                 type="button"
                 aria-pressed={view === "inbox"}
                 onclick={() => setView("inbox")}
-                title="Files waiting for a decision"
+                title="Files waiting for a decision (1)"
               >
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <path d="M22 12h-6l-2 3h-4l-2-3H2" />
@@ -451,7 +624,7 @@
                 type="button"
                 aria-pressed={view === "folders"}
                 onclick={() => setView("folders")}
-                title="Manage watched folders"
+                title="Manage watched folders (2)"
               >
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
@@ -463,7 +636,9 @@
                 type="button"
                 aria-pressed={view === "rules"}
                 onclick={() => setView("rules")}
-                title={rules.error ? "Rules — needs attention" : "Rules for suggesting destinations"}
+                title={rules.error
+                  ? "Rules — needs attention (3)"
+                  : "Rules for suggesting destinations (3)"}
               >
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <path d="M4 7h9" /><path d="M19 7h1" /><circle cx="16" cy="7" r="2.3" />
@@ -471,6 +646,18 @@
                 </svg>
                 <span>Rules</span>
                 {#if rules.error}<span class="tab-alert" aria-hidden="true"></span>{/if}
+              </button>
+              <button
+                class="view-tab{view === 'history' ? ' is-active' : ''}"
+                type="button"
+                aria-pressed={view === "history"}
+                onclick={() => setView("history")}
+                title="Recent moves and trashes you can undo (4)"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M3 12a9 9 0 1 0 3-6.7" /><path d="M3 4v5h5" /><path d="M12 7v5l3 2" />
+                </svg>
+                <span>History</span>
               </button>
             </div>
           {/if}
@@ -503,7 +690,17 @@
                 <path d="M12 7.5h.01" />
               {/if}
             </svg>
-            <span>{notice.text}</span>
+            <span class="notice-text">{notice.text}</span>
+            {#if notice.action}
+              <button
+                class="notice-action"
+                type="button"
+                onclick={() => notice?.action?.run()}
+                title={notice.action.title}
+              >
+                {notice.action.label}
+              </button>
+            {/if}
           </div>
         {/if}
 
@@ -531,7 +728,7 @@
                       class="file-row{selected?.id === item.id ? ' is-selected' : ''}"
                       type="button"
                       onclick={() => selectIndex(index)}
-                      ondblclick={() => approveItem(item)}
+                      ondblclick={() => activateItem(item)}
                       title={item.path}
                       aria-current={selected?.id === item.id ? "true" : undefined}
                     >
@@ -552,30 +749,47 @@
                           <span>{formatRelativeTime(item.detectedAtMs, now)}</span>
                         </span>
                       </span>
-                      {#if item.suggestion}
-                        <span
-                          class="suggestion"
-                          title={`${item.suggestion.ruleName} · priority ${item.suggestion.priority} → ${item.suggestion.destinationDir}`}
-                        >
-                          <span class="target-pill">
+                      <span class="file-side">
+                        {#if item.duplicate}
+                          <span
+                            class="duplicate-chip"
+                            data-location={item.duplicate.location}
+                            title={`${item.duplicate.location === "filed"
+                              ? "Same bytes as the filed copy"
+                              : "Same bytes as the tracked file"} ${item.duplicate.ofName} (${item.duplicate.ofPath})`}
+                          >
                             <svg viewBox="0 0 24 24" aria-hidden="true">
-                              <path d="M5 18 19 6" /><path d="M10 6h9v9" />
+                              <rect x="9" y="9" width="11" height="11" rx="2" />
+                              <path d="M5 15V6a2 2 0 0 1 2-2h9" />
                             </svg>
-                            <span class="target-text">{item.suggestion.destinationDisplay}</span>
+                            <span class="duplicate-text">Same as {item.duplicate.ofName}</span>
                           </span>
-                          <span class="suggestion-note">
-                            {item.suggestion.renamed
-                              ? `${item.suggestion.ruleName} · as ${item.suggestion.suggestedName}`
-                              : item.suggestion.ruleName}
+                        {/if}
+                        {#if item.suggestion}
+                          <span
+                            class="suggestion"
+                            title={`${item.suggestion.ruleName} · priority ${item.suggestion.priority} → ${item.suggestion.destinationDir}`}
+                          >
+                            <span class="target-pill">
+                              <svg viewBox="0 0 24 24" aria-hidden="true">
+                                <path d="M5 18 19 6" /><path d="M10 6h9v9" />
+                              </svg>
+                              <span class="target-text">{item.suggestion.destinationDisplay}</span>
+                            </span>
+                            <span class="suggestion-note">
+                              {item.suggestion.renamed
+                                ? `${item.suggestion.ruleName} · as ${item.suggestion.suggestedName}`
+                                : item.suggestion.ruleName}
+                            </span>
                           </span>
-                        </span>
-                      {:else}
-                        <span
-                          class="no-rule"
-                          title="No rule matches this file yet. Add one in Rules."
-                          >No rule</span
-                        >
-                      {/if}
+                        {:else}
+                          <span
+                            class="no-rule"
+                            title="No rule matches this file yet. Press e to choose where it goes, or add one in Rules."
+                            >No rule</span
+                          >
+                        {/if}
+                      </span>
                     </button>
                   </li>
                 {/each}
@@ -584,6 +798,8 @@
             <div class="action-bar" aria-label="Keyboard shortcuts">
               <span class="action-hint"><kbd>↑↓</kbd><span>Select</span></span>
               <span class="action-hint"><kbd>Enter</kbd><span>File</span></span>
+              <span class="action-hint"><kbd>e</kbd><span>Where…</span></span>
+              <span class="action-hint"><kbd>Del</kbd><span>Trash</span></span>
               <span class="action-hint"><kbd>i</kbd><span>Ignore</span></span>
               <span class="action-hint"><kbd>o</kbd><span>Open</span></span>
               <span class="action-hint"><kbd>r</kbd><span>Reveal</span></span>
@@ -679,8 +895,35 @@
                 {/each}
               </ul>
             {/if}
+
+            <div class="setting-card">
+              <span class="setting-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24">
+                  <path d="M12 3v10" /><path d="m8 9 4 4 4-4" />
+                  <path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" />
+                </svg>
+              </span>
+              <span class="setting-info">
+                <span class="setting-title">Launch at login</span>
+                <span class="setting-desc">Start Drift quietly in the tray when you sign in.</span>
+              </span>
+              <button
+                class="switch{status.autostartEnabled ? ' is-on' : ''}"
+                type="button"
+                role="switch"
+                aria-checked={status.autostartEnabled}
+                aria-label="Launch at login"
+                title={status.autostartEnabled
+                  ? "Stop launching Drift at login"
+                  : "Launch Drift when you sign in"}
+                onclick={toggleAutostart}
+                disabled={autostartBusy || busy}
+              >
+                <span class="switch-knob"></span>
+              </button>
+            </div>
           </div>
-        {:else}
+        {:else if view === "rules"}
           <div class="pane rules-view">
             <div class="rules-head">
               <div class="rules-title">
@@ -764,6 +1007,83 @@
                         {/if}
                       </span>
                     </span>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          </div>
+        {:else}
+          <div class="pane history-view">
+            <div class="history-head">
+              <div>
+                <h2>History</h2>
+                <p>Recent moves and trashes, newest first. Undo puts a file back where it came from.</p>
+              </div>
+            </div>
+
+            {#if history.length === 0}
+              <p class="history-empty">
+                Nothing filed or trashed yet. Files you handle will be listed here.
+              </p>
+            {:else}
+              <ul class="history-list" aria-label="Recent moves and trashes">
+                {#each history as entry (entry.id)}
+                  <li class="history-row{entry.status === 'undone' ? ' is-undone' : ''}">
+                    <span class="history-icon" data-kind={entry.kind} aria-hidden="true">
+                      {#if entry.kind === "trash"}
+                        <svg viewBox="0 0 24 24">
+                          <path d="M4 7h16" /><path d="M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+                          <path d="m6 7 1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12" />
+                          <path d="M10 11v6" /><path d="M14 11v6" />
+                        </svg>
+                      {:else}
+                        <svg viewBox="0 0 24 24">
+                          <path
+                            d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"
+                          />
+                          <path d="M12 10v5" /><path d="m9.5 12.5 2.5 2.5 2.5-2.5" />
+                        </svg>
+                      {/if}
+                    </span>
+                    <span class="history-info">
+                      <span class="history-name-line">
+                        <span class="history-name" title={entry.fromPath}>{entry.fileName}</span>
+                        {#if entry.status === "undone"}
+                          <span class="status-chip" data-status="undone">Undone</span>
+                        {:else if entry.status === "failed"}
+                          <span class="status-chip" data-status="failed">Failed</span>
+                        {:else if entry.status === "pending"}
+                          <span class="status-chip" data-status="pending">In progress</span>
+                        {/if}
+                      </span>
+                      <span class="history-action" title={historyAction(entry)}
+                        >{historyAction(entry)}</span
+                      >
+                      <span class="history-meta">
+                        {#if entry.ruleName}
+                          <span>{entry.ruleName}</span>
+                          <span class="sep" aria-hidden="true">·</span>
+                        {/if}
+                        <span>{formatRelativeTime(entry.completedAtMs ?? entry.createdAtMs, now)}</span>
+                        {#if entry.status === "undone" && entry.undoneAtMs !== null}
+                          <span class="sep" aria-hidden="true">·</span>
+                          <span>undone {formatRelativeTime(entry.undoneAtMs, now)}</span>
+                        {/if}
+                      </span>
+                    </span>
+                    {#if entry.canUndo}
+                      <button
+                        class="btn-ghost history-undo"
+                        type="button"
+                        onclick={() => undoHistoryEntry(entry)}
+                        disabled={actionBusy || busy}
+                        title={entry.kind === "trash"
+                          ? `Restore “${entry.fileName}” from the Trash`
+                          : `Move “${entry.fileName}” back to where it came from`}
+                      >
+                        Undo
+                      </button>
+                    {/if}
                   </li>
                 {/each}
               </ul>

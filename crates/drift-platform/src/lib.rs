@@ -1,20 +1,25 @@
-//! OS-facing services for Drift.
-//!
-//! M0 provides the resolved app directories and settings persistence. The filesystem
-//! watcher, trash, and open/reveal helpers join this crate in later milestones.
+//! OS-facing services for Drift: per-user directories and settings, file probing and
+//! lazy BLAKE3 hashing, unique-name planning and no-replace moves, atomic text writes,
+//! and recycle-bin trash with restore where the platform supports it.
 
 pub mod fsops;
+pub mod hash;
 pub mod paths;
 pub mod probe;
 pub mod settings;
+pub mod trashops;
 
-pub use fsops::{MoveMethod, missing_dirs, move_no_replace, plan_unique_path, remove_empty_dirs};
+pub use fsops::{
+    MoveMethod, missing_dirs, move_no_replace, plan_unique_path, remove_empty_dirs, write_atomic,
+};
+pub use hash::hash_file;
 pub use paths::{Paths, home_dir};
 pub use probe::{
     FileSnapshot, ProbeError, ProbedFile, now_ms, probe_file, snapshot_regular_file,
     system_time_to_ms,
 };
 pub use settings::SettingsStore;
+pub use trashops::{TrashOpError, move_to_trash, restore_from_trash};
 
 use std::path::PathBuf;
 use thiserror::Error;

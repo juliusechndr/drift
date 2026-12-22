@@ -1,4 +1,4 @@
-import type { FileKind, InboxItem } from "./types";
+import type { FileKind, HistoryEntry, InboxItem } from "./types";
 
 export const KIND_LABELS: Record<FileKind, string> = {
   image: "Image",
@@ -42,4 +42,30 @@ export function formatRelativeTime(timestampMs: number, nowMs: number): string {
 /** What precedes size and age in a file row: `PDF`, or the kind label when there is no extension. */
 export function fileCaption(item: Pick<InboxItem, "ext" | "kind">): string {
   return item.ext ? item.ext.toUpperCase() : KIND_LABELS[item.kind];
+}
+
+/** One-line description of a history row, in the past tense for finished work. */
+export function historyAction(entry: HistoryEntry): string {
+  if (entry.kind === "trash") {
+    switch (entry.status) {
+      case "done":
+        return "Moved to the Trash";
+      case "undone":
+        return "Restored from the Trash";
+      case "failed":
+        return "Could not be moved to the Trash";
+      default:
+        return "Moving to the Trash…";
+    }
+  }
+  switch (entry.status) {
+    case "done":
+      return entry.destinationDisplay ? `Filed to ${entry.destinationDisplay}` : "Filed";
+    case "undone":
+      return "Restored to its folder";
+    case "failed":
+      return "Could not be filed";
+    default:
+      return "Filing…";
+  }
 }

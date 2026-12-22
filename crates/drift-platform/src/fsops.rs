@@ -1,5 +1,5 @@
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -180,6 +180,59 @@ pub fn remove_empty_dirs(dirs: &[PathBuf]) {
     }
 }
 
+/// Writes `bytes` to `path` through a flushed temp file beside it and a rename, creating
+/// parent directories when needed. On Windows the existing file is removed just before
+/// the rename because `rename` cannot replace it there.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = temp_sibling(path);
+    let result = (|| -> io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        replace_file(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn temp_sibling(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    parent.join(format!(".{name}.drift-tmp-{}", std::process::id()))
+}
+
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        match fs::rename(from, to) {
+            Ok(()) => Ok(()),
+            Err(_) if to.exists() => {
+                fs::remove_file(to)?;
+                fs::rename(from, to)
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,5 +363,23 @@ mod tests {
         assert!(target.join("keep.txt").exists());
         remove_empty_dirs(&[target.join("empty-leaf")]);
         assert!(!target.join("empty-leaf").exists());
+    }
+
+    #[test]
+    fn write_atomic_creates_and_replaces_files_without_leftovers() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("nested").join("rules.toml");
+        write_atomic(&path, b"first").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+
+        write_atomic(&path, b"second version").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second version");
+
+        let leftovers: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("drift-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "unexpected temp files: {leftovers:?}");
     }
 }

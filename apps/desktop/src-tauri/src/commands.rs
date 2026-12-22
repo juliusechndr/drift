@@ -2,7 +2,10 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-use drift_core::{AppStatus, FiledFile, InboxItem, RulesState, STARTER_RULES_TOML, WatchedFolder};
+use drift_core::{
+    AppStatus, FiledFile, HistoryEntry, InboxItem, RulesState, STARTER_RULES_TOML, TrashedFile,
+    WatchedFolder,
+};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_opener::OpenerExt;
 
@@ -103,6 +106,20 @@ pub async fn approve_file(app: AppHandle, id: i64) -> Result<FiledFile, String> 
     library.approve_file(id).map_err(|err| err.to_string())
 }
 
+/// Files a pending item to a folder chosen in the native picker, keeping its name.
+#[tauri::command]
+pub async fn file_to_folder(
+    app: AppHandle,
+    id: i64,
+    destination: String,
+) -> Result<FiledFile, String> {
+    let state = app.state::<AppState>();
+    let library = state.library.get().ok_or(STARTING)?;
+    library
+        .file_to_folder(id, &destination)
+        .map_err(|err| err.to_string())
+}
+
 /// Drops a pending item from the inbox without touching the file.
 #[tauri::command]
 pub async fn ignore_file(app: AppHandle, id: i64) -> Result<(), String> {
@@ -111,14 +128,49 @@ pub async fn ignore_file(app: AppHandle, id: i64) -> Result<(), String> {
     library.ignore_file(id).map_err(|err| err.to_string())
 }
 
-/// Moves a previously filed file back into its folder and restores it to the inbox.
+/// Moves a pending item to the OS recycle bin / trash; undo restores it from there.
 #[tauri::command]
-pub async fn undo_move(app: AppHandle, operation_id: i64) -> Result<(), String> {
+pub async fn trash_file(app: AppHandle, id: i64) -> Result<TrashedFile, String> {
+    let state = app.state::<AppState>();
+    let library = state.library.get().ok_or(STARTING)?;
+    library.trash_file(id).map_err(|err| err.to_string())
+}
+
+/// Reverses a completed move or trash from the history (or this session's undo stack).
+#[tauri::command]
+pub async fn undo_operation(app: AppHandle, operation_id: i64) -> Result<(), String> {
     let state = app.state::<AppState>();
     let library = state.library.get().ok_or(STARTING)?;
     library
-        .undo_move(operation_id)
+        .undo_operation(operation_id)
         .map_err(|err| err.to_string())
+}
+
+/// Most recent journal entries (moves and trashes), newest first.
+#[tauri::command]
+pub async fn get_history(app: AppHandle) -> Result<Vec<HistoryEntry>, String> {
+    let state = app.state::<AppState>();
+    let library = state.library.get().ok_or(STARTING)?;
+    library.history().map_err(|err| err.to_string())
+}
+
+/// Appends a rule for a manual filing's extension to `rules.toml`; returns its name.
+#[tauri::command]
+pub async fn learn_rule_from_operation(
+    app: AppHandle,
+    operation_id: i64,
+) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let library = state.library.get().ok_or(STARTING)?;
+    library
+        .learn_rule_from_operation(operation_id)
+        .map_err(|err| err.to_string())
+}
+
+/// Registers or removes Drift from the OS login items.
+#[tauri::command]
+pub fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
+    state::set_autostart(&app, enabled)
 }
 
 /// Opens a pending inbox item with the OS default application.

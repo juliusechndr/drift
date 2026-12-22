@@ -2,21 +2,24 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use chrono::Datelike;
 use drift_core::{
-    FileKind, FiledFile, InboxItem, RuleInput, RuleMatch, RuleSet, RulesState, SuggestionView,
-    TemplateContext, WatchedFolder, extension_of, is_ignored_name,
+    DuplicateLocation, DuplicateView, FileKind, FiledFile, HistoryEntry, InboxItem, RuleInput,
+    RuleMatch, RuleSet, RulesState, SuggestionView, TemplateContext, TrashedFile, WatchedFolder,
+    extension_of, is_ignored_name,
 };
 use drift_platform::{
-    FileSnapshot, ProbeError, ProbedFile, missing_dirs, move_no_replace, now_ms, plan_unique_path,
-    probe_file, remove_empty_dirs, snapshot_regular_file,
+    FileSnapshot, ProbeError, ProbedFile, TrashOpError, hash_file, missing_dirs, move_no_replace,
+    move_to_trash, now_ms, plan_unique_path, probe_file, remove_empty_dirs, restore_from_trash,
+    snapshot_regular_file, write_atomic,
 };
 use drift_store::{
-    BaselineFile, FILE_STATE_BASELINE, FILE_STATE_PENDING, FileMetadata, NewFile, OPERATION_DONE,
-    OPERATION_KIND_MOVE, Store, StoreError,
+    BaselineFile, FILE_STATE_BASELINE, FILE_STATE_PENDING, FileMetadata, FileRow, NewFile,
+    NewFiledFile, OPERATION_DONE, OPERATION_KIND_MOVE, OPERATION_KIND_TRASH, OperationRow, Store,
+    StoreError,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
@@ -26,6 +29,11 @@ use crate::{Change, Command, Message, ServiceError};
 /// How long to wait after the last change to `rules.toml` before re-reading it, so editors
 /// that write in several steps do not cause a burst of reloads.
 const RULES_RELOAD_DEBOUNCE: Duration = Duration::from_millis(250);
+/// Rule name recorded for manually chosen destinations. History hides it, and only manual
+/// filings can be turned into a rule.
+const MANUAL_RULE_NAME: &str = "Manual";
+/// How many journal entries the History view receives.
+const HISTORY_LIMIT: usize = 100;
 
 /// Timing knobs for the watcher pipeline.
 #[derive(Debug, Clone)]
@@ -51,6 +59,53 @@ impl Default for ServiceConfig {
 
 type ChangeCallback = std::sync::Arc<dyn Fn(Change) + Send + Sync + 'static>;
 
+// ── Lazy hashing worker ────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub(crate) enum HashOwner {
+    File = 0,
+    Filed = 1,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HashJob {
+    owner: HashOwner,
+    id: i64,
+    path: PathBuf,
+    size_bytes: u64,
+    /// `modified_at_ms` for watched rows, `filed_at_ms` for filed copies. Lets the engine
+    /// discard results for rows whose metadata changed while the hash was running.
+    stamp: i64,
+}
+
+pub(crate) struct HashOutcome {
+    job: HashJob,
+    result: io::Result<String>,
+}
+
+/// Starts the single BLAKE3 worker. It hashes files off the engine thread and posts each
+/// result back as [`Message::Hashed`]; it exits once the engine drops its sender.
+pub(crate) fn spawn_hash_worker(tx: Sender<Message>) -> Sender<HashJob> {
+    let (job_tx, job_rx) = std::sync::mpsc::channel::<HashJob>();
+    let _ = std::thread::Builder::new()
+        .name("drift-hash".to_owned())
+        .spawn(move || {
+            while let Ok(job) = job_rx.recv() {
+                let result = hash_file(&job.path);
+                if tx
+                    .send(Message::Hashed(HashOutcome { job, result }))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    job_tx
+}
+
+// ── Engine state ───────────────────────────────────────────────────────────
+
 pub(crate) struct Engine {
     store: Store,
     config: ServiceConfig,
@@ -70,6 +125,10 @@ pub(crate) struct Engine {
     /// Pending stability and disappearance checks, keyed by file path.
     checks: HashMap<PathBuf, Check>,
     paused: bool,
+    hash_tx: Sender<HashJob>,
+    /// Jobs already queued or finished, keyed by owner/id/size/stamp so every candidate is
+    /// hashed at most once per content version.
+    hash_requested: HashSet<(u8, i64, u64, i64)>,
 }
 
 /// A scheduled check. Both kinds run from the engine's timer loop, so the engine never
@@ -131,9 +190,9 @@ impl IngestError {
     }
 }
 
-/// Journal payload for a move from a watched folder to a rule destination. It carries
-/// everything needed to finish an interrupted move and to restore the inbox row on undo,
-/// because the pending `files` row is removed once the move is confirmed.
+/// Journal payload for a move from a watched folder to a rule or chosen destination. It
+/// carries everything needed to finish an interrupted move and to restore the inbox row
+/// on undo, because the pending `files` row is removed once the move is confirmed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MovePayload {
@@ -150,6 +209,37 @@ struct MovePayload {
     modified_at_ms: i64,
     tokens: Vec<String>,
     detected_at_ms: i64,
+    #[serde(default)]
+    content_hash: Option<String>,
+}
+
+/// Journal payload for moving a pending file to the OS recycle bin. Undo locates the
+/// newest matching trash item by name and original parent folder.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrashPayload {
+    file_id: i64,
+    folder_id: i64,
+    from: String,
+    name: String,
+    ext: String,
+    kind: FileKind,
+    size_bytes: u64,
+    modified_at_ms: i64,
+    tokens: Vec<String>,
+    detected_at_ms: i64,
+}
+
+struct DuplicateCandidate {
+    owner: HashOwner,
+    id: i64,
+    path: PathBuf,
+    size_bytes: u64,
+    stamp: i64,
+    name: String,
+    of_path: String,
+    location: DuplicateLocation,
+    content_hash: Option<String>,
 }
 
 fn path_string(path: &Path) -> String {
@@ -246,7 +336,68 @@ fn probed_to_metadata(probed: ProbedFile) -> FileMetadata {
     }
 }
 
+// ── Learned-rule helpers ───────────────────────────────────────────────────
+
+/// Escapes a value for a TOML basic string.
+fn toml_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch.is_control() => out.push_str(&format!("\\u{:04X}", ch as u32)),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Builds a destination template for `dir`: `{{home}}/...` when it sits inside the home
+/// directory, otherwise an absolute path with `/` separators (valid on every platform).
+fn destination_template(dir: &Path, home: &Path) -> String {
+    match dir.strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "{{home}}".to_owned(),
+        Ok(rest) => format!("{{{{home}}}}/{}", rest.to_string_lossy().replace('\\', "/")),
+        Err(_) => dir.to_string_lossy().replace('\\', "/"),
+    }
+}
+
+/// Renders a new `[[rules]]` block matching an extension (or a kind for extensionless
+/// files) to a fixed destination template.
+fn render_learned_rule(
+    name: &str,
+    priority: i32,
+    ext: &str,
+    kind: FileKind,
+    destination: &str,
+) -> String {
+    let matcher = if ext.is_empty() {
+        format!("{{ kind = [\"{}\"] }}", kind.as_str())
+    } else {
+        format!("{{ ext = [\"{}\"] }}", toml_escape(ext))
+    };
+    format!(
+        "\n[[rules]]\nname = \"{}\"\npriority = {}\nmatch = {}\ndestination = \"{}\"\n",
+        toml_escape(name),
+        priority,
+        matcher,
+        toml_escape(destination)
+    )
+}
+
+fn capitalize_kind(kind: FileKind) -> String {
+    let mut chars = kind.as_str().chars();
+    match chars.next() {
+        Some(first) => format!("{}{} files", first.to_ascii_uppercase(), chars.as_str()),
+        None => "Files".to_owned(),
+    }
+}
+
 impl Engine {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         store: Store,
         config: ServiceConfig,
@@ -255,6 +406,7 @@ impl Engine {
         on_change: ChangeCallback,
         watcher: RecommendedWatcher,
         paused: bool,
+        hash_tx: Sender<HashJob>,
     ) -> Self {
         Self {
             store,
@@ -269,12 +421,14 @@ impl Engine {
             roots: HashMap::new(),
             checks: HashMap::new(),
             paused,
+            hash_tx,
+            hash_requested: HashSet::new(),
         }
     }
 
     /// Engine thread entry point: load rules and watched folders, recover interrupted
-    /// moves, reconcile once, then serve commands, watcher events, and timers until
-    /// shutdown.
+    /// operations, reconcile once, then serve commands, watcher events, hashes, and
+    /// timers until shutdown.
     pub(crate) fn run(mut self, rx: Receiver<Message>) {
         if let Err(err) = self.startup() {
             tracing::error!(error = %err, "startup reconciliation failed");
@@ -311,6 +465,7 @@ impl Engine {
 
             match message {
                 Message::Fs(event) => self.handle_fs_event(event),
+                Message::Hashed(outcome) => self.handle_hash_result(outcome),
                 Message::Command(Command::Shutdown) => break,
                 Message::Command(command) => self.handle_command(command),
             }
@@ -356,7 +511,7 @@ impl Engine {
         if !self.paused {
             self.reconcile_all(Instant::now());
         }
-        // Always publish a full snapshot so the UI's counts match the database.
+        // Always publish a full snapshot so the UI's counts and history match the database.
         self.emit_all_change();
         Ok(())
     }
@@ -392,15 +547,37 @@ impl Engine {
                 let result = self.approve_file(id);
                 let _ = reply.send(result);
             }
+            Command::FileToFolder {
+                id,
+                destination,
+                reply,
+            } => {
+                let result = self.file_to_folder(id, &destination);
+                let _ = reply.send(result);
+            }
             Command::IgnoreFile { id, reply } => {
                 let result = self.ignore_file(id);
                 let _ = reply.send(result);
             }
-            Command::UndoMove {
+            Command::TrashFile { id, reply } => {
+                let result = self.trash_file(id);
+                let _ = reply.send(result);
+            }
+            Command::UndoOperation {
                 operation_id,
                 reply,
             } => {
-                let result = self.undo_move(operation_id);
+                let result = self.undo_operation(operation_id);
+                let _ = reply.send(result);
+            }
+            Command::History { reply } => {
+                let _ = reply.send(Ok(self.history_snapshot()));
+            }
+            Command::LearnRuleFromOperation {
+                operation_id,
+                reply,
+            } => {
+                let result = self.learn_rule_from_operation(operation_id);
                 let _ = reply.send(result);
             }
             Command::FilePath { id, reply } => {
@@ -588,7 +765,7 @@ impl Engine {
         self.rules = rules;
         self.rules_error = error;
         if emit && changed {
-            self.push_change(true, false, true);
+            self.push_change(true, false, true, false);
         }
     }
 
@@ -604,7 +781,7 @@ impl Engine {
         paths_equal(path, &self.rules_path)
     }
 
-    // ── Suggestions ─────────────────────────────────────────────────────────
+    // ── Suggestions & duplicates ────────────────────────────────────────────
 
     fn suggestion_view(
         &self,
@@ -640,19 +817,205 @@ impl Engine {
         })
     }
 
-    /// The inbox, newest first, with each item's current suggestion attached.
-    fn inbox_snapshot(&self) -> Result<Vec<InboxItem>, StoreError> {
+    /// Queues a BLAKE3 job at most once per owner/id/size/stamp.
+    fn schedule_hash(
+        &mut self,
+        owner: HashOwner,
+        id: i64,
+        path: PathBuf,
+        size_bytes: u64,
+        stamp: i64,
+    ) {
+        let key = (owner as u8, id, size_bytes, stamp);
+        if self.hash_requested.insert(key)
+            && let Err(err) = self.hash_tx.send(HashJob {
+                owner,
+                id,
+                path,
+                size_bytes,
+                stamp,
+            })
+        {
+            tracing::warn!(error = %err, "could not queue a hash job");
+        }
+    }
+
+    /// Returns the first byte-identical file for an inbox row, scheduling lazy BLAKE3
+    /// hashes for the row and its same-size candidates along the way.
+    ///
+    /// Candidates are baselines (any), older pending files, then previously filed copies.
+    /// Only the newer of two identical pending files is flagged, so a pair does not
+    /// point at each other. Zero-byte files are ignored as duplicate noise.
+    fn duplicate_for(&mut self, item: &InboxItem, row: &FileRow) -> Option<DuplicateView> {
+        if item.size_bytes == 0 || row.state != FILE_STATE_PENDING {
+            return None;
+        }
+        let others = match self.store.active_files_with_size(item.size_bytes, item.id) {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not list duplicate candidates");
+                return None;
+            }
+        };
+        let filed = match self.store.filed_files_with_size(item.size_bytes) {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not list filed duplicate candidates");
+                return None;
+            }
+        };
+
+        let mut candidates: Vec<DuplicateCandidate> = Vec::new();
+        for other in others {
+            if other.state == FILE_STATE_PENDING && other.id >= row.id {
+                continue;
+            }
+            candidates.push(DuplicateCandidate {
+                owner: HashOwner::File,
+                id: other.id,
+                path: PathBuf::from(&other.path),
+                size_bytes: other.size_bytes,
+                stamp: other.modified_at_ms,
+                name: other.name,
+                of_path: other.path,
+                location: DuplicateLocation::Watched,
+                content_hash: other.content_hash,
+            });
+        }
+        for copy in filed {
+            candidates.push(DuplicateCandidate {
+                owner: HashOwner::Filed,
+                id: copy.id,
+                path: PathBuf::from(&copy.path),
+                size_bytes: copy.size_bytes,
+                stamp: copy.filed_at_ms,
+                name: copy.original_name,
+                of_path: copy.path,
+                location: DuplicateLocation::Filed,
+                content_hash: copy.content_hash,
+            });
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+
+        if row.content_hash.is_none() {
+            self.schedule_hash(
+                HashOwner::File,
+                row.id,
+                PathBuf::from(&row.path),
+                row.size_bytes,
+                row.modified_at_ms,
+            );
+        }
+        for candidate in &candidates {
+            if candidate.content_hash.is_none() {
+                self.schedule_hash(
+                    candidate.owner,
+                    candidate.id,
+                    candidate.path.clone(),
+                    candidate.size_bytes,
+                    candidate.stamp,
+                );
+            }
+        }
+
+        let own_hash = row.content_hash.as_deref()?;
+        for candidate in &candidates {
+            if candidate.content_hash.as_deref() == Some(own_hash) {
+                return Some(DuplicateView {
+                    of_name: candidate.name.clone(),
+                    of_path: candidate.of_path.clone(),
+                    location: candidate.location,
+                });
+            }
+        }
+        None
+    }
+
+    fn handle_hash_result(&mut self, outcome: HashOutcome) {
+        let job = outcome.job;
+        match outcome.result {
+            Ok(hash) => {
+                let updated = match job.owner {
+                    HashOwner::File => match self.store.file_by_id(job.id) {
+                        Ok(Some(row))
+                            if row.path == path_string(&job.path)
+                                && row.size_bytes == job.size_bytes
+                                && row.modified_at_ms == job.stamp =>
+                        {
+                            self.store.set_file_hash(row.id, &hash).unwrap_or(false)
+                        }
+                        _ => false,
+                    },
+                    HashOwner::Filed => match self.store.filed_file_by_id(job.id) {
+                        Ok(Some(row))
+                            if row.path == path_string(&job.path)
+                                && row.size_bytes == job.size_bytes
+                                && row.filed_at_ms == job.stamp =>
+                        {
+                            self.store
+                                .set_filed_file_hash(row.id, &hash)
+                                .unwrap_or(false)
+                        }
+                        _ => false,
+                    },
+                };
+                if updated {
+                    tracing::debug!(path = %job.path.display(), "cached content hash for duplicate detection");
+                    self.emit_inbox_change();
+                }
+            }
+            Err(err) => tracing::debug!(
+                path = %job.path.display(),
+                error = %err,
+                "could not hash a file for duplicate detection"
+            ),
+        }
+    }
+
+    /// The inbox, newest first, with each item's current suggestion and duplicate match.
+    fn inbox_snapshot(&mut self) -> Result<Vec<InboxItem>, StoreError> {
         let mut items = self.store.list_pending_inbox()?;
         for item in &mut items {
             item.suggestion =
                 self.suggestion_view(&item.name, &item.ext, item.kind, item.size_bytes);
+            item.duplicate = match self.store.file_by_id(item.id) {
+                Ok(Some(row)) => self.duplicate_for(item, &row),
+                _ => None,
+            };
         }
         Ok(items)
     }
 
-    // ── Filing commands ─────────────────────────────────────────────────────
+    // ── Filing, ignoring, trashing, undo ────────────────────────────────────
 
-    /// Moves a pending file to its rule destination through a journaled, no-replace move.
+    /// Makes sure a pending row still has its file on disk. A vanished source is forgotten
+    /// from the inbox and reported to the caller.
+    fn ensure_source_present(&mut self, row: &FileRow) -> Result<(), ServiceError> {
+        let from = PathBuf::from(&row.path);
+        match snapshot_regular_file(&from) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(ServiceError::SourceMissing {
+                name: row.name.clone(),
+            }),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if self.store.delete_file(row.id)? {
+                    self.emit_inbox_change();
+                }
+                Err(ServiceError::SourceMissing {
+                    name: row.name.clone(),
+                })
+            }
+            Err(err) => Err(ServiceError::Io {
+                action: "inspect",
+                path: from,
+                source: err,
+            }),
+        }
+    }
+
+    /// Moves a pending file to its rule destination.
     fn approve_file(&mut self, id: i64) -> Result<FiledFile, ServiceError> {
         let Some(row) = self.store.file_by_id(id)? else {
             return Err(ServiceError::FileNotInInbox);
@@ -660,25 +1023,7 @@ impl Engine {
         if row.state != FILE_STATE_PENDING {
             return Err(ServiceError::FileNotInInbox);
         }
-
-        let from = PathBuf::from(&row.path);
-        match snapshot_regular_file(&from) {
-            Ok(Some(_)) => {}
-            Ok(None) => return Err(ServiceError::SourceMissing { name: row.name }),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                if self.store.delete_file(row.id)? {
-                    self.emit_inbox_change();
-                }
-                return Err(ServiceError::SourceMissing { name: row.name });
-            }
-            Err(err) => {
-                return Err(ServiceError::Io {
-                    action: "inspect",
-                    path: from,
-                    source: err,
-                });
-            }
-        }
+        self.ensure_source_present(&row)?;
 
         let matched: RuleMatch = {
             let context = self.template_context();
@@ -697,6 +1042,43 @@ impl Engine {
                 })?
         };
         let destination_dir = render_destination(&matched.destination);
+        self.execute_file(row, destination_dir, matched.file_name, matched.rule_name)
+    }
+
+    /// Moves a pending file to a folder the user picked, keeping its name.
+    fn file_to_folder(&mut self, id: i64, destination: &Path) -> Result<FiledFile, ServiceError> {
+        let Some(row) = self.store.file_by_id(id)? else {
+            return Err(ServiceError::FileNotInInbox);
+        };
+        if row.state != FILE_STATE_PENDING {
+            return Err(ServiceError::FileNotInInbox);
+        }
+        self.ensure_source_present(&row)?;
+        let destination_dir =
+            dunce::canonicalize(destination).map_err(|_| ServiceError::NotADirectory {
+                path: destination.to_path_buf(),
+            })?;
+        if !destination_dir.is_dir() {
+            return Err(ServiceError::NotADirectory {
+                path: destination.to_path_buf(),
+            });
+        }
+        let base_name = row.name.clone();
+        self.execute_file(row, destination_dir, base_name, MANUAL_RULE_NAME.to_owned())
+    }
+
+    /// Commits a planned file move: create folders, plan a unique target, journal the
+    /// move, move with no-replace semantics, then atomically record the filed copy and
+    /// retire the pending row. Any failure rolls back the filesystem so the journal and
+    /// inbox agree.
+    fn execute_file(
+        &mut self,
+        row: FileRow,
+        destination_dir: PathBuf,
+        base_name: String,
+        rule_name: String,
+    ) -> Result<FiledFile, ServiceError> {
+        let from = PathBuf::from(&row.path);
         let missing = missing_dirs(&destination_dir);
         if let Err(err) = fs::create_dir_all(&destination_dir) {
             remove_empty_dirs(&missing);
@@ -706,12 +1088,12 @@ impl Engine {
                 source: err,
             });
         }
-        let target_path = plan_unique_path(&destination_dir, &matched.file_name);
+        let target_path = plan_unique_path(&destination_dir, &base_name);
         let target_name = target_path
             .file_name()
             .and_then(|name| name.to_str())
             .map(str::to_owned)
-            .unwrap_or_else(|| matched.file_name.clone());
+            .unwrap_or_else(|| base_name.clone());
         let target_path_string = path_string(&target_path);
 
         let payload = MovePayload {
@@ -720,7 +1102,7 @@ impl Engine {
             from: row.path.clone(),
             to: target_path_string.clone(),
             created_dirs: missing.iter().map(|dir| path_string(dir)).collect(),
-            rule_name: matched.rule_name.clone(),
+            rule_name: rule_name.clone(),
             name: row.name.clone(),
             ext: row.ext.clone(),
             kind: row.kind,
@@ -728,6 +1110,7 @@ impl Engine {
             modified_at_ms: row.modified_at_ms,
             tokens: row.tokens.clone(),
             detected_at_ms: row.detected_at_ms,
+            content_hash: row.content_hash.clone(),
         };
         let payload_json = match serde_json::to_string(&payload) {
             Ok(json) => json,
@@ -763,9 +1146,19 @@ impl Engine {
             });
         }
 
-        let completion = self
-            .store
-            .complete_move_operation(operation_id, Some(row.id), now_ms());
+        let completed_at_ms = now_ms();
+        let completion = self.store.complete_filing_operation(
+            operation_id,
+            row.id,
+            &NewFiledFile {
+                path: &target_path_string,
+                original_name: &row.name,
+                size_bytes: row.size_bytes,
+                content_hash: row.content_hash.as_deref(),
+                filed_at_ms: completed_at_ms,
+            },
+            completed_at_ms,
+        );
         let completion_error: Option<io::Error> = match completion {
             Ok(true) => None,
             Ok(false) => Some(io::Error::other("the journal entry was no longer pending")),
@@ -804,10 +1197,10 @@ impl Engine {
         tracing::info!(
             file = %row.name,
             target = %target_path_string,
-            rule = %matched.rule_name,
+            rule = %rule_name,
             "filed file"
         );
-        self.emit_inbox_change();
+        self.emit_activity_change();
         Ok(FiledFile {
             operation_id,
             original_name: row.name,
@@ -815,7 +1208,7 @@ impl Engine {
             destination_dir: path_string(&destination_dir),
             destination_display: display_path(&destination_dir, &self.home),
             target_path: target_path_string,
-            rule_name: matched.rule_name,
+            rule_name,
         })
     }
 
@@ -841,31 +1234,123 @@ impl Engine {
         }
     }
 
-    /// Reverses a completed move: the file goes back to its original path and returns to
-    /// the inbox as a pending row with its original metadata and detection time. Empty
-    /// destination folders created by the move are removed again.
-    fn undo_move(&mut self, operation_id: i64) -> Result<(), ServiceError> {
+    /// Moves a pending file to the OS recycle bin, journaled so undo can restore it.
+    fn trash_file(&mut self, id: i64) -> Result<TrashedFile, ServiceError> {
+        let Some(row) = self.store.file_by_id(id)? else {
+            return Err(ServiceError::FileNotInInbox);
+        };
+        if row.state != FILE_STATE_PENDING {
+            return Err(ServiceError::FileNotInInbox);
+        }
+        self.ensure_source_present(&row)?;
+
+        let payload = TrashPayload {
+            file_id: row.id,
+            folder_id: row.folder_id,
+            from: row.path.clone(),
+            name: row.name.clone(),
+            ext: row.ext.clone(),
+            kind: row.kind,
+            size_bytes: row.size_bytes,
+            modified_at_ms: row.modified_at_ms,
+            tokens: row.tokens.clone(),
+            detected_at_ms: row.detected_at_ms,
+        };
+        let payload_json = serde_json::to_string(&payload).map_err(|err| ServiceError::Io {
+            action: "journal",
+            path: PathBuf::from(&row.path),
+            source: io::Error::other(err),
+        })?;
+        let operation_id =
+            self.store
+                .insert_pending_operation(OPERATION_KIND_TRASH, &payload_json, now_ms())?;
+
+        if let Err(err) = move_to_trash(Path::new(&row.path)) {
+            let _ = self.store.delete_operation(operation_id);
+            return Err(ServiceError::Trash(err));
+        }
+
+        let completion = self
+            .store
+            .complete_move_operation(operation_id, Some(row.id), now_ms());
+        let completion_error: Option<String> = match completion {
+            Ok(true) => None,
+            Ok(false) => Some("the journal entry was no longer pending".to_owned()),
+            Err(err) => Some(err.to_string()),
+        };
+        if let Some(message) = completion_error {
+            // The file is in the recycle bin; try to bring it back so the pending row
+            // stays truthful. If that fails, the operation stays pending and startup
+            // recovery completes it.
+            let parent = Path::new(&row.path)
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            match restore_from_trash(&row.name, &parent) {
+                Ok(()) => {
+                    let _ = self.store.delete_operation(operation_id);
+                }
+                Err(restore_err) => tracing::error!(
+                    file = %row.name,
+                    error = %restore_err,
+                    completion_error = %message,
+                    "could not restore a file after its trash journal failed; startup recovery will finish it"
+                ),
+            }
+            return Err(ServiceError::Io {
+                action: "journal",
+                path: PathBuf::from(&row.path),
+                source: io::Error::other(message),
+            });
+        }
+
+        tracing::info!(file = %row.name, "moved file to Trash");
+        self.emit_activity_change();
+        Ok(TrashedFile {
+            operation_id,
+            original_name: row.name,
+        })
+    }
+
+    /// Reverses a completed move or trash from the history.
+    fn undo_operation(&mut self, operation_id: i64) -> Result<(), ServiceError> {
         let Some(operation) = self.store.operation_by_id(operation_id)? else {
             return Err(ServiceError::UndoUnavailable {
                 reason: "its journal entry is missing".to_owned(),
             });
         };
-        if operation.kind != OPERATION_KIND_MOVE || operation.status != OPERATION_DONE {
+        if operation.status != OPERATION_DONE {
             return Err(ServiceError::UndoUnavailable {
                 reason: "it is no longer available".to_owned(),
             });
         }
+        match operation.kind.as_str() {
+            OPERATION_KIND_MOVE => self.undo_move_operation(&operation),
+            OPERATION_KIND_TRASH => self.undo_trash_operation(&operation),
+            _ => Err(ServiceError::UndoUnavailable {
+                reason: "this kind of action cannot be undone".to_owned(),
+            }),
+        }
+    }
+
+    fn folder_is_watched(&self, folder_id: i64) -> Result<bool, StoreError> {
+        Ok(self
+            .store
+            .list_watched_folders()?
+            .iter()
+            .any(|folder| folder.id == folder_id))
+    }
+
+    /// Reverses a completed move: the file goes back to its original path and returns to
+    /// the inbox as a pending row with its original metadata and detection time. Empty
+    /// destination folders created by the move are removed again.
+    fn undo_move_operation(&mut self, operation: &OperationRow) -> Result<(), ServiceError> {
         let payload: MovePayload = serde_json::from_str(&operation.payload).map_err(|_| {
             ServiceError::UndoUnavailable {
                 reason: "its journal entry could not be read".to_owned(),
             }
         })?;
-        if !self
-            .store
-            .list_watched_folders()?
-            .iter()
-            .any(|folder| folder.id == payload.folder_id)
-        {
+        if !self.folder_is_watched(payload.folder_id)? {
             return Err(ServiceError::UndoUnavailable {
                 reason: "its original folder is no longer watched".to_owned(),
             });
@@ -916,7 +1401,7 @@ impl Engine {
         };
         match self
             .store
-            .complete_move_undo(operation_id, &restored, now_ms())
+            .complete_move_undo(operation.id, &restored, now_ms())
         {
             Ok(Some(_file_id)) => {
                 let created: Vec<PathBuf> =
@@ -927,7 +1412,7 @@ impl Engine {
                     folder = %from.display(),
                     "undo restored file to its folder"
                 );
-                self.emit_inbox_change();
+                self.emit_activity_change();
                 Ok(())
             }
             outcome => {
@@ -938,7 +1423,7 @@ impl Engine {
                 };
                 if let Err(rollback_err) = move_no_replace(&from, &to) {
                     tracing::error!(
-                        operation = operation_id,
+                        operation = operation.id,
                         error = %rollback_err,
                         "could not move the file back to its destination after a failed undo"
                     );
@@ -957,9 +1442,278 @@ impl Engine {
         }
     }
 
-    /// Startup recovery for moves that were interrupted between journaling and
-    /// confirmation: finish operations whose file reached the destination, discard ones
-    /// that never moved, and flag ambiguous ones for inspection.
+    /// Restores a trashed file from the recycle bin and returns it to the inbox.
+    fn undo_trash_operation(&mut self, operation: &OperationRow) -> Result<(), ServiceError> {
+        let payload: TrashPayload = serde_json::from_str(&operation.payload).map_err(|_| {
+            ServiceError::UndoUnavailable {
+                reason: "its journal entry could not be read".to_owned(),
+            }
+        })?;
+        if !self.folder_is_watched(payload.folder_id)? {
+            return Err(ServiceError::UndoUnavailable {
+                reason: "its original folder is no longer watched".to_owned(),
+            });
+        }
+        let from = PathBuf::from(&payload.from);
+        let Some(parent) = from.parent().map(Path::to_path_buf) else {
+            return Err(ServiceError::UndoUnavailable {
+                reason: "the original folder is unknown".to_owned(),
+            });
+        };
+        if !parent.is_dir() {
+            return Err(ServiceError::UndoUnavailable {
+                reason: "the original folder is missing".to_owned(),
+            });
+        }
+        if from.exists() {
+            return Err(ServiceError::UndoUnavailable {
+                reason: format!("`{}` already exists in the original folder", payload.name),
+            });
+        }
+
+        match restore_from_trash(&payload.name, &parent) {
+            Ok(()) => {}
+            Err(TrashOpError::NotFound) => {
+                return Err(ServiceError::UndoUnavailable {
+                    reason: "the trashed file was not found in the Recycle Bin".to_owned(),
+                });
+            }
+            Err(TrashOpError::RestoreUnsupported) => {
+                return Err(ServiceError::UndoUnavailable {
+                    reason: "restoring from the Recycle Bin is not supported on this platform"
+                        .to_owned(),
+                });
+            }
+            Err(err) => return Err(ServiceError::Trash(err)),
+        }
+        if !from.is_file() {
+            return Err(ServiceError::UndoUnavailable {
+                reason: "the Recycle Bin did not restore the file to its original folder"
+                    .to_owned(),
+            });
+        }
+
+        let restored = NewFile {
+            folder_id: payload.folder_id,
+            path: payload.from.clone(),
+            detected_at_ms: payload.detected_at_ms,
+            metadata: FileMetadata {
+                name: payload.name.clone(),
+                ext: payload.ext.clone(),
+                kind: payload.kind,
+                size_bytes: payload.size_bytes,
+                modified_at_ms: payload.modified_at_ms,
+                tokens: payload.tokens.clone(),
+            },
+        };
+        match self
+            .store
+            .complete_move_undo(operation.id, &restored, now_ms())
+        {
+            Ok(Some(_file_id)) => {
+                tracing::info!(
+                    file = %payload.name,
+                    folder = %parent.display(),
+                    "undo restored file from the Trash"
+                );
+                self.emit_activity_change();
+                Ok(())
+            }
+            outcome => {
+                // Put the file back in the recycle bin so a failed undo changes nothing.
+                let message = match outcome {
+                    Ok(_) => "the journal entry was no longer done".to_owned(),
+                    Err(err) => err.to_string(),
+                };
+                if let Err(trash_err) = move_to_trash(&from) {
+                    tracing::error!(
+                        operation = operation.id,
+                        error = %trash_err,
+                        "could not return a restored file to the Trash after a failed undo"
+                    );
+                }
+                Err(ServiceError::Io {
+                    action: "journal",
+                    path: from,
+                    source: io::Error::other(message),
+                })
+            }
+        }
+    }
+
+    /// Turns a manual filing into a persistent rule appended to `rules.toml`, matching
+    /// the file's extension (or kind, for extensionless files) to the chosen folder.
+    fn learn_rule_from_operation(&mut self, operation_id: i64) -> Result<String, ServiceError> {
+        let Some(operation) = self.store.operation_by_id(operation_id)? else {
+            return Err(ServiceError::NotManualMove);
+        };
+        if operation.kind != OPERATION_KIND_MOVE || operation.status != OPERATION_DONE {
+            return Err(ServiceError::NotManualMove);
+        }
+        let payload: MovePayload =
+            serde_json::from_str(&operation.payload).map_err(|_| ServiceError::NotManualMove)?;
+        if payload.rule_name != MANUAL_RULE_NAME {
+            return Err(ServiceError::NotManualMove);
+        }
+        let destination_dir = Path::new(&payload.to)
+            .parent()
+            .ok_or_else(|| {
+                ServiceError::RulesWrite("the destination folder is unknown".to_owned())
+            })?
+            .to_path_buf();
+        let destination = destination_template(&destination_dir, &self.home);
+
+        let existing_names: HashSet<String> = self
+            .rules
+            .summaries()
+            .iter()
+            .map(|rule| rule.name.to_lowercase())
+            .collect();
+        let base_name = if payload.ext.is_empty() {
+            capitalize_kind(payload.kind)
+        } else {
+            format!("{} files", payload.ext.to_ascii_uppercase())
+        };
+        let mut rule_name = base_name.clone();
+        if existing_names.contains(&rule_name.to_lowercase()) {
+            for number in 2..=9999u32 {
+                let candidate = format!("{base_name} {number}");
+                if !existing_names.contains(&candidate.to_lowercase()) {
+                    rule_name = candidate;
+                    break;
+                }
+            }
+        }
+        let max_priority = self
+            .rules
+            .summaries()
+            .iter()
+            .map(|rule| rule.priority)
+            .max()
+            .unwrap_or(0);
+        let priority = max_priority.max(0).saturating_add(10);
+        let snippet = render_learned_rule(
+            &rule_name,
+            priority,
+            &payload.ext,
+            payload.kind,
+            &destination,
+        );
+
+        let existing = match fs::read_to_string(&self.rules_path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(err) => {
+                return Err(ServiceError::RulesWrite(format!(
+                    "could not read rules.toml: {err}"
+                )));
+            }
+        };
+        let mut combined = existing;
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&snippet);
+
+        // Validate the whole file before touching disk so a broken existing file or a
+        // tricky destination name never results in a half-learned rule.
+        RuleSet::parse(&combined)
+            .and_then(|rules| {
+                rules.validate_paths(&self.home)?;
+                Ok(rules)
+            })
+            .map_err(|err| ServiceError::RulesWrite(err.to_string()))?;
+        write_atomic(&self.rules_path, combined.as_bytes()).map_err(|err| {
+            ServiceError::RulesWrite(format!("could not write rules.toml: {err}"))
+        })?;
+
+        tracing::info!(
+            rule = %rule_name,
+            priority,
+            destination = %destination,
+            "learned a rule from a manual filing"
+        );
+        self.reload_rules(true);
+        Ok(rule_name)
+    }
+
+    // ── History & recovery ──────────────────────────────────────────────────
+
+    fn history_snapshot(&self) -> Vec<HistoryEntry> {
+        match self.store.list_operations(HISTORY_LIMIT) {
+            Ok(operations) => operations.iter().map(|op| self.history_entry(op)).collect(),
+            Err(err) => {
+                tracing::warn!(error = %err, "could not list operations for history");
+                Vec::new()
+            }
+        }
+    }
+
+    fn history_entry(&self, operation: &OperationRow) -> HistoryEntry {
+        let can_undo = operation.status == OPERATION_DONE;
+        let unreadable = |label: &str| HistoryEntry {
+            id: operation.id,
+            kind: operation.kind.clone(),
+            status: operation.status.clone(),
+            file_name: label.to_owned(),
+            from_path: String::new(),
+            to_path: None,
+            destination_display: None,
+            rule_name: None,
+            created_at_ms: operation.created_at_ms,
+            completed_at_ms: operation.completed_at_ms,
+            undone_at_ms: operation.undone_at_ms,
+            can_undo: false,
+        };
+
+        match operation.kind.as_str() {
+            OPERATION_KIND_MOVE => match serde_json::from_str::<MovePayload>(&operation.payload) {
+                Ok(payload) => HistoryEntry {
+                    id: operation.id,
+                    kind: operation.kind.clone(),
+                    status: operation.status.clone(),
+                    file_name: payload.name,
+                    from_path: payload.from,
+                    to_path: Some(payload.to.clone()),
+                    destination_display: Some(display_path(Path::new(&payload.to), &self.home)),
+                    rule_name: if payload.rule_name == MANUAL_RULE_NAME {
+                        None
+                    } else {
+                        Some(payload.rule_name)
+                    },
+                    created_at_ms: operation.created_at_ms,
+                    completed_at_ms: operation.completed_at_ms,
+                    undone_at_ms: operation.undone_at_ms,
+                    can_undo,
+                },
+                Err(_) => unreadable("(unreadable move record)"),
+            },
+            OPERATION_KIND_TRASH => {
+                match serde_json::from_str::<TrashPayload>(&operation.payload) {
+                    Ok(payload) => HistoryEntry {
+                        id: operation.id,
+                        kind: operation.kind.clone(),
+                        status: operation.status.clone(),
+                        file_name: payload.name,
+                        from_path: payload.from,
+                        to_path: None,
+                        destination_display: None,
+                        rule_name: None,
+                        created_at_ms: operation.created_at_ms,
+                        completed_at_ms: operation.completed_at_ms,
+                        undone_at_ms: operation.undone_at_ms,
+                        can_undo,
+                    },
+                    Err(_) => unreadable("(unreadable trash record)"),
+                }
+            }
+            _ => unreadable("(unknown action)"),
+        }
+    }
+
+    /// Startup recovery for moves and trashes interrupted between journaling and
+    /// confirmation: finish operations whose file moved, discard ones that never did, and
+    /// flag ambiguous ones for inspection.
     fn recover_pending_operations(&mut self) {
         let pending = match self.store.list_pending_operations() {
             Ok(rows) => rows,
@@ -969,77 +1723,132 @@ impl Engine {
             }
         };
         for operation in pending {
-            if operation.kind != OPERATION_KIND_MOVE {
-                tracing::warn!(
+            match operation.kind.as_str() {
+                OPERATION_KIND_MOVE => self.recover_move(&operation),
+                OPERATION_KIND_TRASH => self.recover_trash(&operation),
+                _ => tracing::warn!(
                     operation = operation.id,
                     kind = %operation.kind,
                     "leaving unknown pending operation in place"
-                );
-                continue;
+                ),
             }
-            let Ok(payload) = serde_json::from_str::<MovePayload>(&operation.payload) else {
+        }
+    }
+
+    fn recover_move(&mut self, operation: &OperationRow) {
+        let Ok(payload) = serde_json::from_str::<MovePayload>(&operation.payload) else {
+            tracing::warn!(
+                operation = operation.id,
+                "pending move has an unreadable payload; marking it failed"
+            );
+            let _ = self.store.fail_operation(operation.id, now_ms());
+            return;
+        };
+        let from_exists = Path::new(&payload.from).is_file();
+        let to_exists = Path::new(&payload.to).is_file();
+        match (from_exists, to_exists) {
+            (false, true) => {
+                let completed_at_ms = now_ms();
+                match self.store.complete_filing_operation(
+                    operation.id,
+                    payload.file_id,
+                    &NewFiledFile {
+                        path: &payload.to,
+                        original_name: &payload.name,
+                        size_bytes: payload.size_bytes,
+                        content_hash: payload.content_hash.as_deref(),
+                        filed_at_ms: completed_at_ms,
+                    },
+                    completed_at_ms,
+                ) {
+                    Ok(true) => tracing::info!(
+                        operation = operation.id,
+                        to = %payload.to,
+                        "recovered an interrupted move that had already completed"
+                    ),
+                    Ok(false) => {}
+                    Err(err) => tracing::warn!(
+                        operation = operation.id,
+                        error = %err,
+                        "could not complete a recovered move"
+                    ),
+                }
+            }
+            (true, false) => {
+                let created: Vec<PathBuf> =
+                    payload.created_dirs.iter().map(PathBuf::from).collect();
+                if let Err(err) = self.store.delete_operation(operation.id) {
+                    tracing::warn!(
+                        operation = operation.id,
+                        error = %err,
+                        "could not discard an unmoved journal entry"
+                    );
+                } else {
+                    remove_empty_dirs(&created);
+                    tracing::info!(
+                        operation = operation.id,
+                        "discarded a move that never started"
+                    );
+                }
+            }
+            (true, true) => {
                 tracing::warn!(
                     operation = operation.id,
-                    "pending move has an unreadable payload; marking it failed"
+                    from = %payload.from,
+                    to = %payload.to,
+                    "both the source and destination exist for a pending move; marking it failed"
                 );
                 let _ = self.store.fail_operation(operation.id, now_ms());
-                continue;
-            };
-            let from_exists = Path::new(&payload.from).is_file();
-            let to_exists = Path::new(&payload.to).is_file();
-            match (from_exists, to_exists) {
-                (false, true) => {
-                    match self.store.complete_move_operation(
-                        operation.id,
-                        Some(payload.file_id),
-                        now_ms(),
-                    ) {
-                        Ok(true) => tracing::info!(
-                            operation = operation.id,
-                            to = %payload.to,
-                            "recovered an interrupted move that had already completed"
-                        ),
-                        Ok(false) => {}
-                        Err(err) => tracing::warn!(
-                            operation = operation.id,
-                            error = %err,
-                            "could not complete a recovered move"
-                        ),
-                    }
-                }
-                (true, false) => {
-                    let created: Vec<PathBuf> =
-                        payload.created_dirs.iter().map(PathBuf::from).collect();
-                    if let Err(err) = self.store.delete_operation(operation.id) {
-                        tracing::warn!(
-                            operation = operation.id,
-                            error = %err,
-                            "could not discard an unmoved journal entry"
-                        );
-                    } else {
-                        remove_empty_dirs(&created);
-                        tracing::info!(
-                            operation = operation.id,
-                            "discarded a move that never started"
-                        );
-                    }
-                }
-                (true, true) => {
-                    tracing::warn!(
-                        operation = operation.id,
-                        from = %payload.from,
-                        to = %payload.to,
-                        "both the source and destination exist for a pending move; marking it failed"
-                    );
-                    let _ = self.store.fail_operation(operation.id, now_ms());
-                }
-                (false, false) => {
-                    tracing::warn!(
-                        operation = operation.id,
-                        "neither source nor destination exists for a pending move; marking it failed"
-                    );
-                    let _ = self.store.fail_operation(operation.id, now_ms());
-                }
+            }
+            (false, false) => {
+                tracing::warn!(
+                    operation = operation.id,
+                    "neither source nor destination exists for a pending move; marking it failed"
+                );
+                let _ = self.store.fail_operation(operation.id, now_ms());
+            }
+        }
+    }
+
+    fn recover_trash(&mut self, operation: &OperationRow) {
+        let Ok(payload) = serde_json::from_str::<TrashPayload>(&operation.payload) else {
+            tracing::warn!(
+                operation = operation.id,
+                "pending trash has an unreadable payload; marking it failed"
+            );
+            let _ = self.store.fail_operation(operation.id, now_ms());
+            return;
+        };
+        if Path::new(&payload.from).is_file() {
+            // The file is still in its folder, so the trash call never completed.
+            if let Err(err) = self.store.delete_operation(operation.id) {
+                tracing::warn!(
+                    operation = operation.id,
+                    error = %err,
+                    "could not discard an unstarted trash entry"
+                );
+            } else {
+                tracing::info!(
+                    operation = operation.id,
+                    "discarded a trash action that never ran"
+                );
+            }
+        } else {
+            match self
+                .store
+                .complete_move_operation(operation.id, Some(payload.file_id), now_ms())
+            {
+                Ok(true) => tracing::info!(
+                    operation = operation.id,
+                    file = %payload.name,
+                    "recovered a trash operation that had already completed"
+                ),
+                Ok(false) => {}
+                Err(err) => tracing::warn!(
+                    operation = operation.id,
+                    error = %err,
+                    "could not complete a recovered trash operation"
+                ),
             }
         }
     }
@@ -1519,7 +2328,7 @@ impl Engine {
         Ok(folders)
     }
 
-    fn push_change(&self, inbox: bool, folders: bool, rules: bool) {
+    fn push_change(&mut self, inbox: bool, folders: bool, rules: bool, history: bool) {
         let (inbox_items, inbox_count) = if inbox {
             match self.inbox_snapshot() {
                 Ok(items) => {
@@ -1552,21 +2361,95 @@ impl Engine {
         } else {
             None
         };
+        let history_items = if history {
+            Some(self.history_snapshot())
+        } else {
+            None
+        };
 
         (self.on_change)(Change {
             inbox: inbox_items,
             folders: folder_items,
             rules: rules_state,
+            history: history_items,
             inbox_count,
             folder_count: self.roots.len(),
         });
     }
 
-    fn emit_all_change(&self) {
-        self.push_change(true, true, true);
+    fn emit_all_change(&mut self) {
+        self.push_change(true, true, true, true);
     }
 
-    fn emit_inbox_change(&self) {
-        self.push_change(true, false, false);
+    fn emit_inbox_change(&mut self) {
+        self.push_change(true, false, false, false);
+    }
+
+    /// A file was filed, trashed, or restored: the inbox and the history both changed.
+    fn emit_activity_change(&mut self) {
+        self.push_change(true, false, false, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destination_template_contracts_the_home_directory() {
+        let home = Path::new("/home/me");
+        assert_eq!(
+            destination_template(Path::new("/home/me/Documents/Notes"), home),
+            "{{home}}/Documents/Notes"
+        );
+        assert_eq!(destination_template(home, home), "{{home}}");
+        assert_eq!(
+            destination_template(Path::new("/mnt/other"), home),
+            "/mnt/other"
+        );
+    }
+
+    #[test]
+    fn learned_rules_render_valid_toml_that_parses() {
+        let snippet = render_learned_rule(
+            "TXT files",
+            110,
+            "txt",
+            FileKind::Document,
+            "{{home}}/Notes \"quoted\"",
+        );
+        let rules = RuleSet::parse(&snippet).unwrap();
+        let summaries = rules.summaries();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].name, "TXT files");
+        assert_eq!(summaries[0].priority, 110);
+        assert_eq!(summaries[0].description, "extension: txt");
+        assert_eq!(summaries[0].destination, "{{home}}/Notes \"quoted\"");
+
+        let kind_snippet =
+            render_learned_rule("Image files", 10, "", FileKind::Image, "{{home}}/Pics");
+        let rules = RuleSet::parse(&kind_snippet).unwrap();
+        assert_eq!(rules.summaries()[0].description, "kind: image");
+    }
+
+    #[test]
+    fn escaped_values_survive_a_round_trip_through_toml() {
+        let snippet = render_learned_rule(
+            "Odd \"name\"",
+            10,
+            "txt",
+            FileKind::Document,
+            "/tmp/with \"quotes\" and \\backslash",
+        );
+        let rules = RuleSet::parse(&snippet).unwrap();
+        let summary = &rules.summaries()[0];
+        assert_eq!(summary.name, "Odd \"name\"");
+        assert_eq!(summary.destination, "/tmp/with \"quotes\" and \\backslash");
+    }
+
+    #[test]
+    fn kind_labels_for_extensionless_rules_are_capitalized() {
+        assert_eq!(capitalize_kind(FileKind::Image), "Image files");
+        assert_eq!(capitalize_kind(FileKind::Other), "Other files");
     }
 }

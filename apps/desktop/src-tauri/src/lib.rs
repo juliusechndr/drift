@@ -17,6 +17,7 @@ use drift_platform::{Paths, SettingsStore};
 use drift_service::{Library, ServiceConfig};
 use drift_store::Store;
 use tauri::{AppHandle, Manager, WindowEvent};
+use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use crate::state::AppState;
@@ -62,6 +63,10 @@ fn run_app(paths: Paths) -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!("a second instance was launched; showing the palette");
             palette::show(app);
         }))
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(
@@ -84,8 +89,13 @@ fn run_app(paths: Paths) -> Result<(), Box<dyn std::error::Error>> {
             commands::get_rules,
             commands::reload_rules,
             commands::approve_file,
+            commands::file_to_folder,
             commands::ignore_file,
-            commands::undo_move,
+            commands::trash_file,
+            commands::undo_operation,
+            commands::get_history,
+            commands::learn_rule_from_operation,
+            commands::set_autostart,
             commands::open_inbox_file,
             commands::reveal_inbox_file,
             commands::open_rules_file,
@@ -149,7 +159,14 @@ fn setup(app: &mut tauri::App, paths: Paths) -> Result<(), Box<dyn std::error::E
         ),
     }
 
-    let pause_item = tray::build(app, settings.paused)?;
+    let autostart = match app.autolaunch().is_enabled() {
+        Ok(enabled) => enabled,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not read the launch-at-login state");
+            false
+        }
+    };
+    let (pause_item, autostart_item) = tray::build(app, settings.paused, autostart)?;
 
     // A syntactically invalid accelerator must not stop startup: fall back to the
     // built-in shortcut. (Empty or whitespace values were already repaired on load.)
@@ -177,6 +194,8 @@ fn setup(app: &mut tauri::App, paths: Paths) -> Result<(), Box<dyn std::error::E
         shortcut,
         hotkey_registered: AtomicBool::new(false),
         pause_item,
+        autostart_item,
+        autostart_enabled: AtomicBool::new(autostart),
         rules_file: rules_file.clone(),
         inbox_count: AtomicUsize::new(0),
         folder_count: AtomicUsize::new(0),

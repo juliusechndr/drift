@@ -5,8 +5,9 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use drift_core::{AppStatus, Settings, format_hotkey};
 use drift_platform::SettingsStore;
 use drift_service::{Change, Library};
-use tauri::menu::MenuItem;
+use tauri::menu::{CheckMenuItem, MenuItem};
 use tauri::{AppHandle, Emitter, Manager, Wry};
+use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_global_shortcut::Shortcut;
 
 use crate::tray::TRAY_ID;
@@ -19,6 +20,8 @@ pub const INBOX_EVENT: &str = "inbox-changed";
 pub const FOLDERS_EVENT: &str = "folders-changed";
 /// Event carrying the active rules and the last load error (`RulesState`).
 pub const RULES_EVENT: &str = "rules-changed";
+/// Event carrying the journal history (`Vec<HistoryEntry>`), newest first.
+pub const HISTORY_EVENT: &str = "history-changed";
 
 /// Managed Tauri state shared by tray events, shortcut callbacks, and palette commands.
 pub struct AppState {
@@ -32,6 +35,10 @@ pub struct AppState {
     pub hotkey_registered: AtomicBool,
     /// Tray item whose label reflects the paused state.
     pub pause_item: MenuItem<Wry>,
+    /// Tray check item for launch at login.
+    pub autostart_item: CheckMenuItem<Wry>,
+    /// Mirrors the OS autostart registration so the tray and palette agree.
+    pub autostart_enabled: AtomicBool,
     /// Full path of the user-editable `rules.toml`, for the Rules view.
     pub rules_file: PathBuf,
     /// Mirrors the engine's inbox count so the status snapshot needs no engine round-trip.
@@ -60,6 +67,7 @@ pub fn status(app: &AppHandle) -> AppStatus {
         hotkey_registered: state.hotkey_registered.load(Ordering::Relaxed),
         watched_folder_count: state.folder_count.load(Ordering::Relaxed),
         inbox_count: state.inbox_count.load(Ordering::Relaxed),
+        autostart_enabled: state.autostart_enabled.load(Ordering::Relaxed),
     }
 }
 
@@ -99,6 +107,11 @@ pub fn apply_library_change(app: &AppHandle, change: Change) {
         && let Err(err) = app.emit(RULES_EVENT, rules)
     {
         tracing::warn!(error = %err, "could not emit the rules state");
+    }
+    if let Some(history) = change.history
+        && let Err(err) = app.emit(HISTORY_EVENT, history)
+    {
+        tracing::warn!(error = %err, "could not emit the history");
     }
     update_tray_tooltip(app);
     emit_status(app);
@@ -145,6 +158,26 @@ pub fn apply_paused_ui(app: &AppHandle, paused: bool) -> tauri::Result<()> {
         "Pause watching"
     })?;
     update_tray_tooltip(app);
+    Ok(())
+}
+
+/// Registers or removes Drift from the OS login items and keeps the tray check item and
+/// palette toggle in sync. Errors leave the previous state untouched.
+pub fn set_autostart(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    let result = if enabled {
+        app.autolaunch().enable()
+    } else {
+        app.autolaunch().disable()
+    };
+    result.map_err(|err| format!("could not update launch at login: {err}"))?;
+
+    let state = app.state::<AppState>();
+    state.autostart_enabled.store(enabled, Ordering::Relaxed);
+    if let Err(err) = state.autostart_item.set_checked(enabled) {
+        tracing::warn!(error = %err, "could not update the tray check mark");
+    }
+    tracing::info!(enabled, "launch at login changed");
+    emit_status(app);
     Ok(())
 }
 

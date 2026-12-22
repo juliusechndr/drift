@@ -1,9 +1,10 @@
 //! Headless orchestration for Drift.
 //!
 //! A single engine thread owns the SQLite store, the OS filesystem watcher, the active
-//! rule set, and all timing state. The desktop app talks to it through [`Library`], a
-//! small handle that sends commands and waits for replies, and receives [`Change`]
-//! notifications through a callback so it can update the tray and palette.
+//! rule set, and all timing state; a tiny worker thread hashes files with BLAKE3 only
+//! when duplicate detection needs it. The desktop app talks to the engine through
+//! [`Library`], a small handle that sends commands and waits for replies, and receives
+//! [`Change`] notifications through a callback so it can update the tray and palette.
 
 mod engine;
 
@@ -14,8 +15,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 
-use drift_core::{FiledFile, InboxItem, RulesState, WatchedFolder};
-use drift_platform::PlatformError;
+use drift_core::{FiledFile, HistoryEntry, InboxItem, RulesState, TrashedFile, WatchedFolder};
+use drift_platform::{PlatformError, TrashOpError};
 use drift_store::{Store, StoreError};
 use thiserror::Error;
 
@@ -26,6 +27,7 @@ pub struct Change {
     pub inbox: Option<Vec<InboxItem>>,
     pub folders: Option<Vec<WatchedFolder>>,
     pub rules: Option<RulesState>,
+    pub history: Option<Vec<HistoryEntry>>,
     pub inbox_count: usize,
     pub folder_count: usize,
 }
@@ -57,8 +59,14 @@ pub enum ServiceError {
         #[source]
         source: std::io::Error,
     },
-    #[error("the move can no longer be undone: {reason}")]
+    #[error(transparent)]
+    Trash(#[from] TrashOpError),
+    #[error("the action can no longer be undone: {reason}")]
     UndoUnavailable { reason: String },
+    #[error("only a manually filed file can be turned into a rule")]
+    NotManualMove,
+    #[error("could not add a rule: {0}")]
+    RulesWrite(String),
     #[error("the background service is no longer running")]
     EngineStopped,
     #[error("could not start the background engine thread: {0}")]
@@ -97,13 +105,29 @@ pub(crate) enum Command {
         id: i64,
         reply: Reply<FiledFile>,
     },
+    FileToFolder {
+        id: i64,
+        destination: PathBuf,
+        reply: Reply<FiledFile>,
+    },
     IgnoreFile {
         id: i64,
         reply: Reply<()>,
     },
-    UndoMove {
+    TrashFile {
+        id: i64,
+        reply: Reply<TrashedFile>,
+    },
+    UndoOperation {
         operation_id: i64,
         reply: Reply<()>,
+    },
+    History {
+        reply: Reply<Vec<HistoryEntry>>,
+    },
+    LearnRuleFromOperation {
+        operation_id: i64,
+        reply: Reply<String>,
     },
     FilePath {
         id: i64,
@@ -112,10 +136,11 @@ pub(crate) enum Command {
     Shutdown,
 }
 
-/// Everything queued for the engine thread: UI commands and OS watcher events.
+/// Everything queued for the engine thread: UI commands, watcher events, and hashes.
 pub(crate) enum Message {
     Command(Command),
     Fs(notify::Event),
+    Hashed(engine::HashOutcome),
 }
 
 /// Handle to the running engine. Methods are safe to call from any thread and block
@@ -129,7 +154,7 @@ impl Library {
     /// Starts the engine on `store` and returns immediately; startup reconciliation runs
     /// on the engine thread. `rules_file` is watched for edits and re-read as it changes.
     /// `on_change` is called from the engine thread whenever the inbox, watched folders,
-    /// or rules change, including an initial snapshot once startup finishes.
+    /// rules, or history change, including an initial snapshot once startup finishes.
     ///
     /// When `paused` is true, no new files are analyzed until [`Library::set_paused`]
     /// resumes; files that arrived in the meantime are picked up by the resume reconcile.
@@ -152,6 +177,7 @@ impl Library {
                 }
                 Err(err) => tracing::warn!(error = %err, "filesystem watcher reported an error"),
             })?;
+        let hash_tx = engine::spawn_hash_worker(tx.clone());
 
         let engine = engine::Engine::new(
             store,
@@ -161,6 +187,7 @@ impl Library {
             Arc::new(on_change),
             watcher,
             paused,
+            hash_tx,
         );
         let join = thread::Builder::new()
             .name("drift-engine".to_owned())
@@ -191,7 +218,7 @@ impl Library {
         self.call(|reply| Command::Folders { reply })
     }
 
-    /// The inbox, newest first, with the current rule suggestion attached to each item.
+    /// The inbox, newest first, with the current rule suggestion and duplicate match.
     pub fn inbox(&self) -> Result<Vec<InboxItem>, ServiceError> {
         self.call(|reply| Command::Inbox { reply })
     }
@@ -212,11 +239,25 @@ impl Library {
         self.call(|reply| Command::ReloadRules { reply })
     }
 
-    /// Files a pending item using its current rule suggestion. The move is journaled so
-    /// [`Library::undo_move`] can restore it; the returned [`FiledFile`] carries the
-    /// journal entry's operation id.
+    /// Files a pending item using its current rule suggestion. The move is journaled and
+    /// recorded in the history, so [`Library::undo_operation`] can restore it.
     pub fn approve_file(&self, id: i64) -> Result<FiledFile, ServiceError> {
         self.call(|reply| Command::ApproveFile { id, reply })
+    }
+
+    /// Files a pending item to a folder the user chose, keeping its name (with a ` (1)`
+    /// suffix if needed). Manual moves can be turned into a rule with
+    /// [`Library::learn_rule_from_operation`].
+    pub fn file_to_folder(
+        &self,
+        id: i64,
+        destination: impl AsRef<Path>,
+    ) -> Result<FiledFile, ServiceError> {
+        self.call(|reply| Command::FileToFolder {
+            id,
+            destination: destination.as_ref().to_owned(),
+            reply,
+        })
     }
 
     /// Drops a pending item from the inbox without touching the file on disk.
@@ -224,10 +265,31 @@ impl Library {
         self.call(|reply| Command::IgnoreFile { id, reply })
     }
 
-    /// Moves a previously filed file back to its watched folder and restores it to the
-    /// inbox as pending.
-    pub fn undo_move(&self, operation_id: i64) -> Result<(), ServiceError> {
-        self.call(|reply| Command::UndoMove {
+    /// Moves a pending item to the OS recycle bin / trash, leaving a reversible journal
+    /// entry in the history.
+    pub fn trash_file(&self, id: i64) -> Result<TrashedFile, ServiceError> {
+        self.call(|reply| Command::TrashFile { id, reply })
+    }
+
+    /// Reverses a completed operation from the history: moves the file back from its
+    /// destination (or restores it from the recycle bin) and returns it to the inbox.
+    pub fn undo_operation(&self, operation_id: i64) -> Result<(), ServiceError> {
+        self.call(|reply| Command::UndoOperation {
+            operation_id,
+            reply,
+        })
+    }
+
+    /// Most recent journal entries (moves and trashes), newest first.
+    pub fn history(&self) -> Result<Vec<HistoryEntry>, ServiceError> {
+        self.call(|reply| Command::History { reply })
+    }
+
+    /// Turns a manual filing into a persistent rule in `rules.toml` matching the file's
+    /// extension (or kind, when there is no extension) to the chosen folder. Returns the
+    /// new rule's name.
+    pub fn learn_rule_from_operation(&self, operation_id: i64) -> Result<String, ServiceError> {
+        self.call(|reply| Command::LearnRuleFromOperation {
             operation_id,
             reply,
         })

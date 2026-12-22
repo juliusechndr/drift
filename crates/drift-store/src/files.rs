@@ -55,6 +55,8 @@ pub struct FileRow {
     pub tokens: Vec<String>,
     pub state: String,
     pub detected_at_ms: i64,
+    /// Lazily computed BLAKE3 hex digest of the file's bytes; cleared when metadata changes.
+    pub content_hash: Option<String>,
 }
 
 fn tokens_to_text(tokens: &[String]) -> String {
@@ -92,11 +94,12 @@ fn file_row_from_row(row: &Row<'_>) -> rusqlite::Result<FileRow> {
         tokens: tokens_from_text(&tokens),
         state: row.get(9)?,
         detected_at_ms: row.get(10)?,
+        content_hash: row.get(11)?,
     })
 }
 
 const FILE_ROW_COLUMNS: &str = "id, folder_id, path, name, ext, kind, size_bytes, modified_at_ms, \
-                                 tokens, state, detected_at_ms";
+                                 tokens, state, detected_at_ms, content_hash";
 
 /// Inserts a `pending` row using any connection or transaction. Shared with the operations
 /// repository so undoing a move can restore the inbox row atomically.
@@ -172,7 +175,7 @@ impl Store {
         let changed = self.conn.execute(
             "UPDATE files
              SET name = ?1, ext = ?2, kind = ?3, size_bytes = ?4, modified_at_ms = ?5,
-                 tokens = ?6, updated_at_ms = ?7
+                 tokens = ?6, updated_at_ms = ?7, content_hash = NULL
              WHERE id = ?8",
             params![
                 metadata.name,
@@ -197,10 +200,42 @@ impl Store {
         updated_at_ms: i64,
     ) -> Result<bool, StoreError> {
         let changed = self.conn.execute(
-            "UPDATE files SET size_bytes = ?1, modified_at_ms = ?2, updated_at_ms = ?3 WHERE id = ?4",
+            "UPDATE files SET size_bytes = ?1, modified_at_ms = ?2, updated_at_ms = ?3,
+                 content_hash = NULL WHERE id = ?4",
             params![size_to_db(size_bytes), modified_at_ms, updated_at_ms, id],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Caches a lazily computed BLAKE3 digest for a tracked file.
+    pub fn set_file_hash(&mut self, id: i64, content_hash: &str) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE files SET content_hash = ?1 WHERE id = ?2",
+            params![content_hash, id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Other tracked (pending or baseline) files with the same size, baselines first and
+    /// then oldest id. Candidate list for lazy duplicate detection.
+    pub fn active_files_with_size(
+        &self,
+        size_bytes: u64,
+        exclude_id: i64,
+    ) -> Result<Vec<FileRow>, StoreError> {
+        let sql = format!(
+            "SELECT {FILE_ROW_COLUMNS} FROM files
+             WHERE size_bytes = ?1 AND id != ?2 AND state IN ('pending', 'baseline')
+             ORDER BY CASE state WHEN 'baseline' THEN 0 ELSE 1 END, id"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt
+            .query_map(
+                params![size_to_db(size_bytes), exclude_id],
+                file_row_from_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn file_by_path(&self, path: &str) -> Result<Option<FileRow>, StoreError> {
@@ -269,6 +304,7 @@ impl Store {
                     detected_at_ms: row.get(8)?,
                     modified_at_ms: row.get(9)?,
                     suggestion: None,
+                    duplicate: None,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

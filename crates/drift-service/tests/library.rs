@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use drift_core::{FileKind, InboxItem};
+use drift_core::{DuplicateLocation, DuplicateView, FileKind, InboxItem};
 use drift_service::{Change, Library, ServiceConfig, ServiceError};
 use drift_store::{FileMetadata, NewFile, OPERATION_DONE, OPERATION_KIND_MOVE, Store};
 use serde_json::json;
@@ -362,6 +362,17 @@ fn starting_paused_keeps_existing_inbox_items_and_defers_new_files() {
     assert_eq!(inbox_names(&library), ["before.txt", "during.txt"]);
 }
 
+fn wait_for_duplicate(library: &Library, name: &str) -> DuplicateView {
+    wait_until(&format!("duplicate detection for {name}"), || {
+        library
+            .inbox()
+            .unwrap()
+            .into_iter()
+            .find(|item| item.name == name)
+            .and_then(|item| item.duplicate)
+    })
+}
+
 /// Name of the rule currently suggesting a destination for `name`, if any.
 fn suggestion_rule(library: &Library, name: &str) -> Option<String> {
     library
@@ -463,7 +474,7 @@ destination = "{fallback}"
     ));
 
     // Undo moves the file back, restores the inbox item, and removes the folders it created.
-    library.undo_move(filed.operation_id).unwrap();
+    library.undo_operation(filed.operation_id).unwrap();
     assert!(fixture.watch_path("ACME Receipt 2026.pdf").exists());
     assert!(!target.exists());
     assert!(
@@ -477,7 +488,7 @@ destination = "{fallback}"
         Some("Invoices")
     );
     assert!(matches!(
-        library.undo_move(filed.operation_id),
+        library.undo_operation(filed.operation_id),
         Err(ServiceError::UndoUnavailable { .. })
     ));
 
@@ -513,7 +524,7 @@ destination = "{fallback}"
         fs::read(fallback_dir.join("Other.pdf")).unwrap(),
         b"existing file"
     );
-    library.undo_move(filed_other.operation_id).unwrap();
+    library.undo_operation(filed_other.operation_id).unwrap();
     assert!(!fallback_dir.join("Other (1).pdf").exists());
     assert_eq!(
         fs::read(fallback_dir.join("Other.pdf")).unwrap(),
@@ -796,4 +807,326 @@ fn startup_recovery_finishes_completed_moves_and_discards_unstarted_ones() {
     assert!(store.operation_by_id(op2).unwrap().is_none());
     assert!(store.file_by_id(moved_file_id).unwrap().is_none());
     assert!(store.file_by_id(unmoved_file_id).unwrap().is_some());
+}
+
+#[test]
+fn duplicate_detection_is_lazy_and_matches_watched_baselines_and_pending_copies() {
+    let fixture = Fixture::new();
+    let payload = b"the same bytes for every copy";
+    fs::write(fixture.watch_path("original.txt"), payload).unwrap();
+
+    let library = fixture.spawn(false);
+    library.add_folder(&fixture.watch).unwrap();
+    let reader = Store::open(&fixture.db).unwrap();
+    let original_path = fixture.watch_path("original.txt");
+    // Adding a folder records metadata only; nothing is hashed until needed.
+    assert!(
+        reader
+            .file_by_path(&original_path.to_string_lossy())
+            .unwrap()
+            .unwrap()
+            .content_hash
+            .is_none()
+    );
+
+    fs::write(fixture.watch_path("copy-one.txt"), payload).unwrap();
+    wait_for_file(&library, "copy-one.txt");
+    let duplicate = wait_for_duplicate(&library, "copy-one.txt");
+    assert_eq!(duplicate.of_name, "original.txt");
+    assert_eq!(duplicate.location, DuplicateLocation::Watched);
+    assert_eq!(duplicate.of_path, original_path.to_string_lossy());
+
+    let original_hash = reader
+        .file_by_path(&original_path.to_string_lossy())
+        .unwrap()
+        .unwrap()
+        .content_hash
+        .expect("baseline hash cached after detection");
+    let copy_hash = reader
+        .file_by_path(&fixture.watch_path("copy-one.txt").to_string_lossy())
+        .unwrap()
+        .unwrap()
+        .content_hash
+        .expect("pending hash cached after detection");
+    assert_eq!(original_hash, copy_hash);
+    assert_eq!(original_hash.len(), 64);
+
+    // Same length, different bytes: never flagged, even once its hash is cached.
+    let mut different = payload.to_vec();
+    *different.last_mut().unwrap() = b'!';
+    fs::write(fixture.watch_path("different.txt"), &different).unwrap();
+    wait_for_file(&library, "different.txt");
+    let different_path = fixture.watch_path("different.txt");
+    wait_until("hash of different.txt to be cached", || {
+        reader
+            .file_by_path(&different_path.to_string_lossy())
+            .unwrap()
+            .unwrap()
+            .content_hash
+            .is_some()
+            .then_some(())
+    });
+    thread::sleep(Duration::from_millis(200));
+    let current = library
+        .inbox()
+        .unwrap()
+        .into_iter()
+        .find(|item| item.name == "different.txt")
+        .unwrap();
+    assert_eq!(
+        current.duplicate, None,
+        "same-size different bytes must not be flagged"
+    );
+
+    // A second identical pending file points at the baseline original as well.
+    fs::write(fixture.watch_path("copy-two.txt"), payload).unwrap();
+    wait_for_file(&library, "copy-two.txt");
+    let duplicate = wait_for_duplicate(&library, "copy-two.txt");
+    assert_eq!(duplicate.of_name, "original.txt");
+    assert_eq!(duplicate.location, DuplicateLocation::Watched);
+    let copy_one = library
+        .inbox()
+        .unwrap()
+        .into_iter()
+        .find(|item| item.name == "copy-one.txt")
+        .unwrap();
+    assert_eq!(
+        copy_one.duplicate.as_ref().map(|dup| dup.of_name.as_str()),
+        Some("original.txt")
+    );
+}
+
+#[test]
+fn duplicate_detection_lazily_hashes_previously_filed_copies() {
+    let fixture = Fixture::new();
+    let library = fixture.spawn(false);
+    library.add_folder(&fixture.watch).unwrap();
+
+    let payload = b"filed copy bytes";
+    fs::write(fixture.watch_path("report.txt"), payload).unwrap();
+    let report = wait_for_file(&library, "report.txt");
+    // No same-size peers exist while it is pending, so nothing was hashed yet.
+    let filed_dir = fixture.root().join("Filed");
+    fs::create_dir_all(&filed_dir).unwrap();
+    let filed = library.file_to_folder(report.id, &filed_dir).unwrap();
+    let reader = Store::open(&fixture.db).unwrap();
+    let filed_row = reader
+        .filed_file_by_operation(filed.operation_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        filed_row.content_hash.is_none(),
+        "filing should not force hashing"
+    );
+
+    // A later arrival with the same bytes triggers hashing of both copies.
+    fs::write(fixture.watch_path("report-again.txt"), payload).unwrap();
+    wait_for_file(&library, "report-again.txt");
+    let duplicate = wait_for_duplicate(&library, "report-again.txt");
+    assert_eq!(duplicate.of_name, "report.txt");
+    assert_eq!(duplicate.location, DuplicateLocation::Filed);
+    assert_eq!(
+        duplicate.of_path,
+        filed_dir.join("report.txt").to_string_lossy()
+    );
+    let filed_row = reader
+        .filed_file_by_operation(filed.operation_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        filed_row.content_hash.is_some(),
+        "filed copy hash cached lazily"
+    );
+    let pending_hash = reader
+        .file_by_path(&fixture.watch_path("report-again.txt").to_string_lossy())
+        .unwrap()
+        .unwrap()
+        .content_hash
+        .unwrap();
+    assert_eq!(
+        filed_row.content_hash.as_deref(),
+        Some(pending_hash.as_str())
+    );
+}
+
+#[test]
+fn manual_filing_and_always_do_this_learn_a_winning_rule() {
+    let fixture = Fixture::new();
+    let dest_dir = fixture.root().join("Notes");
+    fs::create_dir_all(&dest_dir).unwrap();
+    let library = fixture.spawn(false);
+    library.add_folder(&fixture.watch).unwrap();
+
+    fs::write(fixture.watch_path("notes.txt"), b"first note").unwrap();
+    let notes = wait_for_file(&library, "notes.txt");
+    assert!(notes.suggestion.is_none());
+    assert!(matches!(
+        library.file_to_folder(notes.id, fixture.root().join("missing")),
+        Err(ServiceError::NotADirectory { .. })
+    ));
+
+    let filed = library.file_to_folder(notes.id, &dest_dir).unwrap();
+    assert_eq!(filed.rule_name, "Manual");
+    assert_eq!(filed.original_name, "notes.txt");
+    assert_eq!(filed.target_name, "notes.txt");
+    assert_eq!(fs::read(dest_dir.join("notes.txt")).unwrap(), b"first note");
+    assert!(!fixture.watch_path("notes.txt").exists());
+    assert!(library.inbox().unwrap().is_empty());
+
+    let history = library.history().unwrap();
+    assert_eq!(history.len(), 1);
+    let entry = &history[0];
+    assert_eq!(entry.id, filed.operation_id);
+    assert_eq!(entry.kind, "move");
+    assert_eq!(entry.status, "done");
+    assert_eq!(entry.file_name, "notes.txt");
+    assert_eq!(entry.rule_name, None, "manual moves have no rule");
+    assert!(entry.can_undo);
+    assert_eq!(entry.to_path.as_deref(), Some(filed.target_path.as_str()));
+    assert!(
+        entry
+            .destination_display
+            .as_deref()
+            .is_some_and(|display| display.ends_with("Notes\\notes.txt")
+                || display.ends_with("Notes/notes.txt")),
+        "unexpected display: {:?}",
+        entry.destination_display
+    );
+
+    // "Always do this": append a rule matching .txt files to the chosen folder.
+    let rule_name = library
+        .learn_rule_from_operation(filed.operation_id)
+        .unwrap();
+    assert_eq!(rule_name, "TXT files");
+    let state = library.rules().unwrap();
+    assert!(state.error.is_none());
+    assert_eq!(state.rules.len(), 1);
+    assert_eq!(state.rules[0].name, "TXT files");
+    assert_eq!(state.rules[0].description, "extension: txt");
+    let home = drift_platform::home_dir().unwrap();
+    let expected_template = match dest_dir.strip_prefix(&home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "{{home}}".to_owned(),
+        Ok(rest) => format!("{{{{home}}}}/{}", rest.to_string_lossy().replace('\\', "/")),
+        Err(_) => toml_path(&dest_dir),
+    };
+    assert_eq!(state.rules[0].destination, expected_template);
+    assert!(
+        fs::read_to_string(&fixture.rules)
+            .unwrap()
+            .contains("[[rules]]")
+    );
+    assert_eq!(state.rules[0].priority, 10);
+
+    // The learned rule suggests the folder for the next .txt file and approve uses it.
+    fs::write(fixture.watch_path("second.txt"), b"second note").unwrap();
+    let second = wait_for_file(&library, "second.txt");
+    let suggestion = second
+        .suggestion
+        .clone()
+        .expect("learned rule should suggest");
+    assert_eq!(suggestion.rule_name, "TXT files");
+    assert_eq!(PathBuf::from(&suggestion.destination_dir), dest_dir);
+    let filed_second = library.approve_file(second.id).unwrap();
+    assert_eq!(filed_second.rule_name, "TXT files");
+    assert_eq!(
+        fs::read(dest_dir.join("second.txt")).unwrap(),
+        b"second note"
+    );
+    assert!(matches!(
+        library.learn_rule_from_operation(filed_second.operation_id),
+        Err(ServiceError::NotManualMove)
+    ));
+
+    // Undo works for rule-based and manual moves; history shows newest first.
+    library.undo_operation(filed_second.operation_id).unwrap();
+    assert!(fixture.watch_path("second.txt").exists());
+    assert!(!dest_dir.join("second.txt").exists());
+    let restored = wait_for_file(&library, "second.txt");
+    assert_eq!(
+        restored.suggestion.as_ref().map(|s| s.rule_name.as_str()),
+        Some("TXT files")
+    );
+    let history = library.history().unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].id, filed_second.operation_id);
+    assert_eq!(history[0].status, "undone");
+    assert!(!history[0].can_undo);
+    assert_eq!(history[0].rule_name.as_deref(), Some("TXT files"));
+    assert_eq!(history[1].id, filed.operation_id);
+    assert!(history[1].can_undo);
+
+    library.undo_operation(filed.operation_id).unwrap();
+    assert!(fixture.watch_path("notes.txt").exists());
+    assert_eq!(library.history().unwrap()[1].status, "undone");
+    assert_eq!(library.rules().unwrap().rules.len(), 1);
+
+    // A second learned rule for the same extension is numbered and wins by priority.
+    fs::write(fixture.watch_path("third.txt"), b"third").unwrap();
+    let third = wait_for_file(&library, "third.txt");
+    let dest2 = fixture.root().join("Notes2");
+    fs::create_dir_all(&dest2).unwrap();
+    let filed_third = library.file_to_folder(third.id, &dest2).unwrap();
+    let second_rule = library
+        .learn_rule_from_operation(filed_third.operation_id)
+        .unwrap();
+    assert_eq!(second_rule, "TXT files 2");
+    let rules = library.rules().unwrap().rules;
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[0].name, "TXT files 2");
+    assert_eq!(rules[0].priority, 20);
+    assert_eq!(rules[1].priority, 10);
+}
+
+#[test]
+#[ignore = "touches the real OS recycle bin; run locally with --ignored"]
+fn trash_moves_to_the_recycle_bin_and_undo_restores_the_file() {
+    let fixture = Fixture::new();
+    let library = fixture.spawn(false);
+    library.add_folder(&fixture.watch).unwrap();
+
+    fs::write(fixture.watch_path("trash-me.txt"), b"throw me away").unwrap();
+    let item = wait_for_file(&library, "trash-me.txt");
+    let trashed = library.trash_file(item.id).unwrap();
+    assert_eq!(trashed.original_name, "trash-me.txt");
+    assert!(!fixture.watch_path("trash-me.txt").exists());
+    assert!(
+        library
+            .inbox()
+            .unwrap()
+            .iter()
+            .all(|i| i.name != "trash-me.txt")
+    );
+
+    let history = library.history().unwrap();
+    assert_eq!(history[0].id, trashed.operation_id);
+    assert_eq!(history[0].kind, "trash");
+    assert_eq!(history[0].status, "done");
+    assert_eq!(history[0].file_name, "trash-me.txt");
+    assert!(history[0].can_undo);
+    assert_eq!(history[0].destination_display, None);
+
+    library.undo_operation(trashed.operation_id).unwrap();
+    assert_eq!(
+        fs::read(fixture.watch_path("trash-me.txt")).unwrap(),
+        b"throw me away"
+    );
+    let restored = wait_for_file(&library, "trash-me.txt");
+    assert_eq!(restored.detected_at_ms, item.detected_at_ms);
+    let history = library.history().unwrap();
+    assert_eq!(history[0].status, "undone");
+    assert!(!history[0].can_undo);
+    assert!(matches!(
+        library.undo_operation(trashed.operation_id),
+        Err(ServiceError::UndoUnavailable { .. })
+    ));
+
+    // Trash it again, then undo again so nothing is left behind in the recycle bin.
+    let second = library.trash_file(restored.id).unwrap();
+    assert!(!fixture.watch_path("trash-me.txt").exists());
+    library.undo_operation(second.operation_id).unwrap();
+    assert_eq!(
+        fs::read(fixture.watch_path("trash-me.txt")).unwrap(),
+        b"throw me away"
+    );
+    assert_eq!(library.history().unwrap()[0].status, "undone");
 }

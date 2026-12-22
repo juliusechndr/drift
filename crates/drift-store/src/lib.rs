@@ -4,16 +4,18 @@
 //! watched folders and files. Suggestions and operations tables exist from schema v2 so
 //! the undo journal and rule engine in M2/M3 land on a stable schema.
 
+mod filed;
 mod files;
 mod folders;
 mod operations;
 
+pub use filed::{FiledFileRow, NewFiledFile};
 pub use files::{
     BaselineFile, FILE_STATE_BASELINE, FILE_STATE_PENDING, FileMetadata, FileRow, NewFile,
 };
 pub use operations::{
-    OPERATION_DONE, OPERATION_FAILED, OPERATION_KIND_MOVE, OPERATION_PENDING, OPERATION_UNDONE,
-    OperationRow,
+    OPERATION_DONE, OPERATION_FAILED, OPERATION_KIND_MOVE, OPERATION_KIND_TRASH, OPERATION_PENDING,
+    OPERATION_UNDONE, OperationRow,
 };
 
 use std::path::{Path, PathBuf};
@@ -79,6 +81,23 @@ const MIGRATIONS: &[&str] = &[
         completed_at_ms INTEGER,
         undone_at_ms  INTEGER
     ) STRICT;",
+    // 3 — M3: lazy content hashes, filed-copy index for duplicates, trash journal kind.
+    "ALTER TABLE files ADD COLUMN content_hash TEXT;
+
+    CREATE INDEX files_size_idx ON files(size_bytes);
+    CREATE INDEX files_content_hash_idx ON files(content_hash) WHERE content_hash IS NOT NULL;
+
+    CREATE TABLE filed_files (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        operation_id  INTEGER NOT NULL UNIQUE REFERENCES operations(id) ON DELETE CASCADE,
+        path          TEXT NOT NULL,
+        original_name TEXT NOT NULL,
+        size_bytes    INTEGER NOT NULL,
+        content_hash  TEXT,
+        filed_at_ms   INTEGER NOT NULL
+    ) STRICT;
+
+    CREATE INDEX filed_files_size_idx ON filed_files(size_bytes);",
 ];
 
 /// Schema version this build expects, equal to the number of migrations.
@@ -205,7 +224,13 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = Store::open(&dir.path().join("drift.db")).unwrap();
 
-        for table in ["watched_folders", "files", "suggestions", "operations"] {
+        for table in [
+            "watched_folders",
+            "files",
+            "suggestions",
+            "operations",
+            "filed_files",
+        ] {
             let count: i64 = store
                 .connection()
                 .query_row(

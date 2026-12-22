@@ -10,7 +10,10 @@ pub mod settings;
 pub mod status;
 
 pub use files::{FileKind, extension_of, is_ignored_name, tokenize_name};
-pub use items::{FiledFile, InboxItem, SuggestionView, WatchedFolder};
+pub use items::{
+    DuplicateLocation, DuplicateView, FiledFile, HistoryEntry, InboxItem, SuggestionView,
+    TrashedFile, WatchedFolder,
+};
 pub use rules::{
     RuleInput, RuleMatch, RuleSet, RuleSetError, RuleSummary, RulesState, STARTER_RULES_TOML,
     TemplateContext, parse_rules,

@@ -53,6 +53,61 @@ pub struct InboxItem {
     /// Current best rule match, or `None` when no rule applies yet.
     #[serde(default)]
     pub suggestion: Option<SuggestionView>,
+    /// A byte-identical file already tracked or filed, once lazily verified.
+    #[serde(default)]
+    pub duplicate: Option<DuplicateView>,
+}
+
+/// Where a duplicate match lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DuplicateLocation {
+    /// A file already in a watched folder (pending or baseline).
+    Watched,
+    /// A previously filed copy at a rule destination.
+    Filed,
+}
+
+/// A byte-identical file found for an inbox item via lazy BLAKE3 hashing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateView {
+    pub of_name: String,
+    pub of_path: String,
+    pub location: DuplicateLocation,
+}
+
+/// Result of trashing a pending file; `operation_id` reverses it from the recycle bin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashedFile {
+    pub operation_id: i64,
+    pub original_name: String,
+}
+
+/// One row of the History tab. Moves and trashes share the journal; payload fields are
+/// flattened into display-ready values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryEntry {
+    pub id: i64,
+    /// `"move"` or `"trash"`.
+    pub kind: String,
+    /// `"done"`, `"undone"`, `"failed"`, or `"pending"`.
+    pub status: String,
+    pub file_name: String,
+    pub from_path: String,
+    /// Final destination for moves; absent for trashes.
+    pub to_path: Option<String>,
+    /// Destination shortened with `~` for moves.
+    pub destination_display: Option<String>,
+    /// Rule that produced the destination; absent for manual moves and trashes.
+    pub rule_name: Option<String>,
+    pub created_at_ms: i64,
+    pub completed_at_ms: Option<i64>,
+    pub undone_at_ms: Option<i64>,
+    /// True for completed operations that undo currently supports.
+    pub can_undo: bool,
 }
 
 /// Result of approving a file: where it went and the journal entry that can undo it.
@@ -98,6 +153,11 @@ mod tests {
                 suggested_name: "invoice.pdf".to_owned(),
                 renamed: false,
             }),
+            duplicate: Some(DuplicateView {
+                of_name: "invoice.pdf".to_owned(),
+                of_path: "/home/me/Downloads/invoice.pdf".to_owned(),
+                location: DuplicateLocation::Watched,
+            }),
         };
         let json = serde_json::to_value(&item).unwrap();
         assert_eq!(json["folderName"], "Downloads");
@@ -112,6 +172,8 @@ mod tests {
         );
         assert_eq!(json["suggestion"]["suggestedName"], "invoice.pdf");
         assert_eq!(json["suggestion"]["renamed"], false);
+        assert_eq!(json["duplicate"]["ofName"], "invoice.pdf");
+        assert_eq!(json["duplicate"]["location"], "watched");
     }
 
     #[test]
@@ -135,5 +197,45 @@ mod tests {
             "/home/me/Documents/Finance/2026/invoice.pdf"
         );
         assert_eq!(json["ruleName"], "Invoices");
+    }
+
+    #[test]
+    fn history_and_trash_dtos_serialize_with_camel_case_keys() {
+        let entry = HistoryEntry {
+            id: 4,
+            kind: "move".to_owned(),
+            status: "done".to_owned(),
+            file_name: "invoice.pdf".to_owned(),
+            from_path: "/home/me/Downloads/invoice.pdf".to_owned(),
+            to_path: Some("/home/me/Documents/Finance/2026/invoice.pdf".to_owned()),
+            destination_display: Some("~/Documents/Finance/2026/invoice.pdf".to_owned()),
+            rule_name: Some("Invoices".to_owned()),
+            created_at_ms: 10,
+            completed_at_ms: Some(20),
+            undone_at_ms: None,
+            can_undo: true,
+        };
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(json["fileName"], "invoice.pdf");
+        assert_eq!(json["fromPath"], "/home/me/Downloads/invoice.pdf");
+        assert_eq!(
+            json["toPath"],
+            "/home/me/Documents/Finance/2026/invoice.pdf"
+        );
+        assert_eq!(
+            json["destinationDisplay"],
+            "~/Documents/Finance/2026/invoice.pdf"
+        );
+        assert_eq!(json["ruleName"], "Invoices");
+        assert_eq!(json["completedAtMs"], 20);
+        assert_eq!(json["canUndo"], true);
+
+        let trashed = TrashedFile {
+            operation_id: 9,
+            original_name: "notes.txt".to_owned(),
+        };
+        let json = serde_json::to_value(&trashed).unwrap();
+        assert_eq!(json["operationId"], 9);
+        assert_eq!(json["originalName"], "notes.txt");
     }
 }

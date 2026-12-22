@@ -10,6 +10,8 @@ export interface AppStatus {
   hotkeyRegistered: boolean;
   watchedFolderCount: number;
   inboxCount: number;
+  /** True when the OS is configured to start Drift at login. */
+  autostartEnabled: boolean;
 }
 
 export const INITIAL_STATUS: AppStatus = {
@@ -19,6 +21,7 @@ export const INITIAL_STATUS: AppStatus = {
   hotkeyRegistered: true,
   watchedFolderCount: 0,
   inboxCount: 0,
+  autostartEnabled: false,
 };
 
 export type FileKind =
@@ -43,6 +46,16 @@ export interface SuggestionView {
   renamed: boolean;
 }
 
+export type DuplicateLocation = "watched" | "filed";
+
+/** Mirrors `drift_core::DuplicateView`: a byte-identical file found via lazy BLAKE3. */
+export interface DuplicateView {
+  ofName: string;
+  ofPath: string;
+  /** `watched` for an existing inbox/baseline file, `filed` for a previously filed copy. */
+  location: DuplicateLocation;
+}
+
 /** Mirrors `drift_core::InboxItem`: a finished file waiting in the inbox. */
 export interface InboxItem {
   id: number;
@@ -59,6 +72,8 @@ export interface InboxItem {
   modifiedAtMs: number;
   /** Current best rule match, or null when no rule applies. */
   suggestion: SuggestionView | null;
+  /** Byte-identical file already tracked or filed, found lazily; null while unknown or unique. */
+  duplicate: DuplicateView | null;
 }
 
 /** Mirrors `drift_core::WatchedFolder`. */
@@ -80,6 +95,35 @@ export interface FiledFile {
   destinationDisplay: string;
   targetPath: string;
   ruleName: string;
+}
+
+/** Mirrors `drift_core::TrashedFile`: a file moved to the OS recycle bin. */
+export interface TrashedFile {
+  operationId: number;
+  originalName: string;
+}
+
+export type HistoryKind = "move" | "trash";
+export type HistoryStatus = "done" | "undone" | "failed" | "pending";
+
+/** Mirrors `drift_core::HistoryEntry`: one journal row in the History view. */
+export interface HistoryEntry {
+  id: number;
+  kind: HistoryKind;
+  status: HistoryStatus;
+  fileName: string;
+  fromPath: string;
+  /** Destination file path for moves; null for trashes. */
+  toPath: string | null;
+  /** Destination with `~` for moves; null for trashes. */
+  destinationDisplay: string | null;
+  /** Rule that chose the destination; null for manual moves and trashes. */
+  ruleName: string | null;
+  createdAtMs: number;
+  completedAtMs: number | null;
+  undoneAtMs: number | null;
+  /** True for completed moves and trashes that undo currently supports. */
+  canUndo: boolean;
 }
 
 /** Mirrors `drift_core::RuleSummary`. */
