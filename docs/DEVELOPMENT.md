@@ -54,9 +54,10 @@ npm run tauri build -- --bundles app,dmg         # macOS
 
 ### Tests
 
-- `cargo test --workspace --locked`: **84 tests** (25 core, 19 platform, 15 store, 16
-  service, 9 desktop, including `--toggle` CLI parsing and Wayland hotkey guidance). They
-  are headless and pass on Linux, Windows, and macOS in CI.
+- `cargo test --workspace --locked`: **85 tests** (25 core, 19 platform, 15 store, 17
+  service, 9 desktop, including `--toggle` CLI parsing, Wayland hotkey guidance, and a
+  canonical-fixture guard so temp-dir symlinks/short names cannot break path assertions).
+  They are headless and pass on Linux, Windows, and macOS in CI.
 - The service integration tests in `crates/drift-service/tests/library.rs` use real
   temporary folders and OS watcher events with shortened timings (`settle` 400 ms,
   `remove_grace` 250 ms).

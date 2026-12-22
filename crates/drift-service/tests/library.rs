@@ -17,6 +17,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Fixture {
     _dir: TempDir,
+    root: PathBuf,
     watch: PathBuf,
     db: PathBuf,
     rules: PathBuf,
@@ -27,13 +28,19 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let watch = dir.path().join("watch");
+        // The engine canonicalizes watched roots (`dunce` on Windows, `/private/var` for
+        // macOS temp dirs), and stores file rows under that resolved path. Resolve the
+        // fixture root once so test-built paths and engine rows name the same files on
+        // every OS (for example Windows runner short paths `RUNNER~1`).
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let watch = root.join("watch");
         fs::create_dir_all(&watch).unwrap();
-        let config_dir = dir.path().join("config");
+        let config_dir = root.join("config");
         fs::create_dir_all(&config_dir).unwrap();
-        let db = dir.path().join("state").join("drift.db");
+        let db = root.join("state").join("drift.db");
         Self {
             _dir: dir,
+            root,
             watch,
             db,
             rules: config_dir.join("rules.toml"),
@@ -47,7 +54,7 @@ impl Fixture {
     }
 
     fn root(&self) -> &Path {
-        self._dir.path()
+        &self.root
     }
 
     fn watch_path(&self, name: &str) -> PathBuf {
@@ -1129,4 +1136,18 @@ fn trash_moves_to_the_recycle_bin_and_undo_restores_the_file() {
         b"throw me away"
     );
     assert_eq!(library.history().unwrap()[0].status, "undone");
+}
+
+#[test]
+fn fixture_paths_are_canonical_on_every_platform() {
+    // Guards the CI-only path failures: temp dirs can contain symlinks or short names
+    // (`/var` on macOS, `RUNNER~1` on Windows), while the engine always stores rows under
+    // the canonical watched root.
+    let fixture = Fixture::new();
+    assert_eq!(
+        fixture.root(),
+        dunce::canonicalize(fixture.root()).unwrap().as_path()
+    );
+    assert_eq!(fixture.watch, dunce::canonicalize(&fixture.watch).unwrap());
+    assert!(fixture.watch.starts_with(fixture.root()));
 }
