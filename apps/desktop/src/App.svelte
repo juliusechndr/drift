@@ -670,6 +670,16 @@
       </header>
 
       <main class="content">
+        {#if status.hotkeyHint}
+          <div class="platform-hint" role="note">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="3" y="6" width="18" height="12" rx="2" />
+              <path d="M7 10h.01M11 10h.01M15 10h.01M7 14h10" />
+            </svg>
+            <span>{status.hotkeyHint}</span>
+          </div>
+        {/if}
+
         {#if notice}
           <div
             class="notice"
@@ -1103,8 +1113,8 @@
               <kbd>{status.hotkeyLabel}</kbd><span>Toggle</span>
             </div>
           {:else}
-            <div class="tray-note" title="Global hotkeys are unavailable, so use the tray icon">
-              Open Drift from the tray icon
+            <div class="tray-note" title={status.hotkeyHint ?? "Global hotkeys are unavailable"}>
+              No global hotkey
             </div>
           {/if}
         {/if}

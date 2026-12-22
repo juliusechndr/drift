@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Tray-only agent app: no Dock icon and no app-switcher entry. The palette still
+       accepts keyboard focus when shown. Matches the Accessory activation policy set
+       at runtime in apps/desktop/src-tauri/src/lib.rs. -->
+  <key>LSUIElement</key>
+  <true/>
+</dict>
+</plist>

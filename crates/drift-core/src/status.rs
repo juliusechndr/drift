@@ -18,6 +18,10 @@ pub struct AppStatus {
     pub inbox_count: usize,
     /// True when the OS is configured to start Drift at login.
     pub autostart_enabled: bool,
+    /// Recovery advice shown in the palette when the global hotkey is unavailable,
+    /// including Wayland guidance (`drift-desktop --toggle`).
+    #[serde(default)]
+    pub hotkey_hint: Option<String>,
 }
 
 #[cfg(test)]
@@ -34,6 +38,7 @@ mod tests {
             watched_folder_count: 2,
             inbox_count: 3,
             autostart_enabled: true,
+            hotkey_hint: Some("Use drift-desktop --toggle from a shortcut.".to_owned()),
         };
         let json = serde_json::to_value(&status).unwrap();
         assert_eq!(json["hotkeyLabel"], "Ctrl+Alt+D");
@@ -41,5 +46,16 @@ mod tests {
         assert_eq!(json["watchedFolderCount"], 2);
         assert_eq!(json["inboxCount"], 3);
         assert_eq!(json["autostartEnabled"], true);
+        assert_eq!(
+            json["hotkeyHint"],
+            "Use drift-desktop --toggle from a shortcut."
+        );
+
+        // Older snapshots without the hint still deserialize (hint becomes `None`).
+        let old: AppStatus = serde_json::from_str(
+            r#"{"paused":false,"hotkey":"","hotkeyLabel":"","hotkeyRegistered":false,"watchedFolderCount":0,"inboxCount":0,"autostartEnabled":false}"#,
+        )
+        .unwrap();
+        assert_eq!(old.hotkey_hint, None);
     }
 }

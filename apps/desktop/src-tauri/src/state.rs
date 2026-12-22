@@ -56,18 +56,56 @@ impl AppState {
     }
 }
 
+/// True when the environment identifies a Wayland session. Used only to pick the
+/// wording of the hotkey fallback advice, not to change how shortcuts are registered.
+pub fn is_wayland_session() -> bool {
+    wayland_from_env(
+        std::env::var_os("WAYLAND_DISPLAY"),
+        std::env::var("XDG_SESSION_TYPE").ok(),
+    )
+}
+
+fn wayland_from_env(
+    wayland_display: Option<std::ffi::OsString>,
+    session_type: Option<String>,
+) -> bool {
+    wayland_display.is_some_and(|value| !value.is_empty())
+        || session_type.is_some_and(|value| value.eq_ignore_ascii_case("wayland"))
+}
+
+/// Advice shown in the palette when the global hotkey could not be registered.
+/// `wayland` is injected so both branches can be tested without touching process env.
+pub fn hotkey_guidance(hotkey_registered: bool, wayland: bool) -> Option<String> {
+    if hotkey_registered {
+        return None;
+    }
+    if wayland {
+        Some(
+            "Wayland doesn’t allow global hotkeys. Open Drift from the tray, or bind a desktop shortcut to run drift-desktop --toggle."
+                .to_owned(),
+        )
+    } else {
+        Some(
+            "The global hotkey couldn’t be registered — another app may be using it. Use the tray icon, or bind a shortcut to run drift-desktop --toggle."
+                .to_owned(),
+        )
+    }
+}
+
 /// Builds the snapshot the palette renders.
 pub fn status(app: &AppHandle) -> AppStatus {
     let state = app.state::<AppState>();
     let settings = state.settings().clone();
+    let hotkey_registered = state.hotkey_registered.load(Ordering::Relaxed);
     AppStatus {
         paused: settings.paused,
         hotkey_label: format_hotkey(&settings.hotkey, cfg!(target_os = "macos")),
         hotkey: settings.hotkey,
-        hotkey_registered: state.hotkey_registered.load(Ordering::Relaxed),
+        hotkey_registered,
         watched_folder_count: state.folder_count.load(Ordering::Relaxed),
         inbox_count: state.inbox_count.load(Ordering::Relaxed),
         autostart_enabled: state.autostart_enabled.load(Ordering::Relaxed),
+        hotkey_hint: hotkey_guidance(hotkey_registered, is_wayland_session()),
     }
 }
 
@@ -196,5 +234,38 @@ fn update_tray_tooltip(app: &AppHandle) {
         && let Err(err) = tray.set_tooltip(Some(tooltip))
     {
         tracing::warn!(error = %err, "could not update the tray tooltip");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn guidance_appears_only_when_the_hotkey_is_unavailable() {
+        assert_eq!(hotkey_guidance(true, false), None);
+        assert_eq!(hotkey_guidance(true, true), None);
+
+        let generic = hotkey_guidance(false, false).unwrap();
+        assert!(generic.contains("tray icon"));
+        assert!(generic.contains("drift-desktop --toggle"));
+
+        let wayland = hotkey_guidance(false, true).unwrap();
+        assert!(wayland.contains("Wayland"));
+        assert!(wayland.contains("tray"));
+        assert!(wayland.contains("drift-desktop --toggle"));
+    }
+
+    #[test]
+    fn wayland_detection_reads_either_environment_marker() {
+        assert!(wayland_from_env(Some(OsString::from("wayland-0")), None));
+        assert!(wayland_from_env(None, Some("wayland".to_owned())));
+        assert!(wayland_from_env(None, Some("Wayland".to_owned())));
+        assert!(!wayland_from_env(
+            Some(OsString::new()),
+            Some("x11".to_owned())
+        ));
+        assert!(!wayland_from_env(None, None));
     }
 }

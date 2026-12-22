@@ -37,15 +37,38 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "Drift",
+    "copyright": "Copyright © 2026 Drift contributors",
     "category": "Utility",
     "shortDescription": "A calm inbox for the files you download.",
-    "longDescription": "Drift watches the folders where files pile up and suggests where each new file should go. You stay in charge: nothing moves without a keypress, and every action can be undone.",
+    "longDescription": "Drift watches folders such as Downloads and Desktop, suggests where each new file should go using your rules, and moves files only when you approve — with safe, undoable moves and trashes.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "perMachine",
+        "installerIcon": "icons/icon.ico",
+        "startMenuFolder": "Drift"
+      }
+    },
+    "linux": {
+      "deb": {
+        "section": "utils",
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "libayatana-appindicator3-1",
+          "librsvg2-2"
+        ]
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "10.15"
+    }
   }
 }

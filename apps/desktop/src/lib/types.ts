@@ -12,6 +12,8 @@ export interface AppStatus {
   inboxCount: number;
   /** True when the OS is configured to start Drift at login. */
   autostartEnabled: boolean;
+  /** Recovery advice shown when the global hotkey is unavailable; null when it works. */
+  hotkeyHint: string | null;
 }
 
 export const INITIAL_STATUS: AppStatus = {
@@ -22,6 +24,7 @@ export const INITIAL_STATUS: AppStatus = {
   watchedFolderCount: 0,
   inboxCount: 0,
   autostartEnabled: false,
+  hotkeyHint: null,
 };
 
 export type FileKind =
@@ -175,8 +178,10 @@ export function describeStatus(status: AppStatus, loaded: boolean): StatusPill {
   if (!status.hotkeyRegistered) {
     return {
       tone: "warn",
-      label: "Tray only",
-      title: "The global hotkey could not be registered. Open Drift from the tray icon.",
+      label: "No hotkey",
+      title:
+        status.hotkeyHint ??
+        "The global hotkey could not be registered. Open Drift from the tray icon.",
     };
   }
   if (status.watchedFolderCount === 0) {

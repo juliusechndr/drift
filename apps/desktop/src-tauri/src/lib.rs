@@ -22,9 +22,17 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use crate::state::AppState;
 
+/// `true` when the first launch should open the palette right away instead of staying
+/// hidden in the tray. Shortcuts on Wayland (where global hotkeys are unavailable) can
+/// run `drift-desktop --toggle`; a second launch always shows the palette already.
+fn should_show_on_start(args: impl IntoIterator<Item = String>) -> bool {
+    args.into_iter().skip(1).any(|arg| arg == "--toggle")
+}
+
 /// Starts the desktop app. Directories and file logging are prepared first so even an
 /// early startup failure is recorded when possible.
 pub fn run() {
+    let show_on_start = should_show_on_start(std::env::args());
     let paths = match Paths::discover().and_then(|paths| {
         paths.ensure()?;
         Ok(paths)
@@ -47,7 +55,7 @@ pub fn run() {
         "starting Drift"
     );
 
-    if let Err(err) = run_app(paths) {
+    if let Err(err) = run_app(paths, show_on_start) {
         tracing::error!(error = %err, "Drift stopped because of an error");
         eprintln!("drift: {err}");
         std::process::exit(1);
@@ -55,12 +63,17 @@ pub fn run() {
     tracing::info!("Drift exited");
 }
 
-fn run_app(paths: Paths) -> Result<(), Box<dyn std::error::Error>> {
+fn run_app(paths: Paths, show_on_start: bool) -> Result<(), Box<dyn std::error::Error>> {
     tauri::Builder::default()
-        // Single-instance must be registered first: launching Drift again focuses the
+        // Single-instance must be registered first: launching Drift again (for example
+        // from a desktop shortcut bound to `drift-desktop --toggle`) focuses or shows the
         // palette of the running process instead of starting a second daemon.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            tracing::info!("a second instance was launched; showing the palette");
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            let toggle = args.iter().any(|arg| arg == "--toggle");
+            tracing::info!(
+                toggle,
+                "a second instance was launched; showing the palette"
+            );
             palette::show(app);
         }))
         .plugin(tauri_plugin_autostart::init(
@@ -103,7 +116,7 @@ fn run_app(paths: Paths) -> Result<(), Box<dyn std::error::Error>> {
             commands::hide_palette,
             commands::set_modal_open
         ])
-        .setup(move |app| setup(app, paths))
+        .setup(move |app| setup(app, paths, show_on_start))
         .on_window_event(|window, event| match event {
             WindowEvent::Focused(focused) if window.label() == palette::LABEL => {
                 if *focused {
@@ -132,7 +145,11 @@ fn run_app(paths: Paths) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn setup(app: &mut tauri::App, paths: Paths) -> Result<(), Box<dyn std::error::Error>> {
+fn setup(
+    app: &mut tauri::App,
+    paths: Paths,
+    show_on_start: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     // Tray-only app on macOS: no Dock icon and no app switcher entry.
     #[cfg(target_os = "macos")]
     app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -216,6 +233,12 @@ fn setup(app: &mut tauri::App, paths: Paths) -> Result<(), Box<dyn std::error::E
         .set(library)
         .map_err(|_| std::io::Error::other("the watcher engine handle was already set"))?;
 
+    if state::is_wayland_session() {
+        tracing::info!(
+            "Wayland session detected; if the global hotkey is refused, bind a desktop shortcut to `drift-desktop --toggle`"
+        );
+    }
+
     let configured_hotkey = app.state::<AppState>().settings().hotkey.clone();
     let accepted = match app.global_shortcut().register(shortcut) {
         Ok(()) => {
@@ -238,6 +261,10 @@ fn setup(app: &mut tauri::App, paths: Paths) -> Result<(), Box<dyn std::error::E
         .store(accepted, Ordering::Relaxed);
 
     state::emit_status(&handle);
+    if show_on_start {
+        tracing::info!("opening the palette on start because --toggle was passed");
+        palette::show(&handle);
+    }
     tracing::info!("Drift is ready in the tray");
     Ok(())
 }
@@ -266,5 +293,19 @@ mod tests {
     fn nonsense_accelerators_are_rejected() {
         assert!(parse_shortcut("NotAKey+Space").is_none());
         assert!(parse_shortcut("").is_none());
+    }
+
+    #[test]
+    fn toggle_flag_shows_the_palette_on_a_cold_start() {
+        let args = |extra: &[&str]| {
+            std::iter::once("drift-desktop".to_owned())
+                .chain(extra.iter().map(|arg| (*arg).to_owned()))
+                .collect::<Vec<_>>()
+        };
+        assert!(should_show_on_start(args(&["--toggle"])));
+        assert!(should_show_on_start(args(&["--other", "--toggle"])));
+        assert!(!should_show_on_start(args(&[])));
+        assert!(!should_show_on_start(args(&["--hidden"])));
+        assert!(!should_show_on_start(args(&["--toggle=false"])));
     }
 }

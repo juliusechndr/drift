@@ -2,77 +2,167 @@
 
 A calm inbox for the files that pile up on your desktop.
 
-Drift watches the folders where downloads and screenshots accumulate, matches each finished file against your rules, and suggests where it should go. You stay in charge: nothing moves without your keypress, collisions never overwrite anything, and every move or trash can be reviewed and undone.
+Drift lives in your tray or menu bar and watches the folders where downloads and screenshots accumulate. When a new file finishes arriving, Drift matches it against your rules and suggests where it should go. Nothing moves without your approval, collisions never overwrite anything, and every move or trash can be undone. When no rule fits, pick a folder once and Drift offers to remember the choice as a rule.
 
-> **Status: M3 complete — learn & polish.** Rules suggest destinations; `Enter` files them, `e` picks any folder and offers **Always do this** to learn a rule, `Delete` moves a file to the OS recycle bin, and `Ctrl+Z` or the new **History** tab reverses moves and trashes. Byte-identical files are flagged by lazy BLAKE3 hashing, and a **Launch at login** switch lives under Folders. See [Roadmap](#roadmap) for what comes next.
+> **Status: M4 complete — platform hardening.** Rules suggest destinations; press `Enter` to file, `e` to choose any folder and optionally **Always do this** to learn a rule, `Delete` to move a file to the Trash, and `Ctrl+Z` or the **History** tab to undo. Byte-identical files are flagged automatically. Windows, macOS, and Linux installers are configured and built by CI (see [Install](#install)). For architecture, packaging internals, and release steps, see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
-## What works today
+## Install
 
-- **Tray app + global hotkey.** `Ctrl+Shift+Space` (`⌘⇧Space` on macOS) toggles the palette near the top of the monitor under the cursor. Left-clicking the tray icon toggles it on Windows/macOS; the tray menu has _Open Drift_, _Pause watching_ / _Resume watching_, a checkable _Launch at login_ item, and _Quit Drift_ (Linux trays expose only the menu). The tray tooltip shows the inbox count: `Drift — 3 to review`, or `Drift — paused · 3 to review`.
-- **Watched folders.** First run offers **Add folder…** with the native picker. Existing files become a silent baseline; only new arrivals are collected. The **Folders** tab lists watched folders with paths, a _Not found_ chip if a folder disappeared, add, remove, and a **Launch at login** switch. Watching is non-recursive (direct children only).
-- **Stability gate.** A file is analyzed only once its size and modification time stay unchanged for 1.2 s. Partial downloads (`.crdownload`, `.part`, `.partial`, `.download`, `.opdownload`, `.filepart`, `.tmp`, `.temp`, `.!ut`, `.!qb`, `.bc!`, `.aria2`), dotfiles, `~$` Office lock files, `Thumbs.db`, and `desktop.ini` are never queued.
-- **Metadata.** Name, lowercased extension, kind, size, modification time, and name tokens (`Q3 Invoice (Final).pdf` → `q3 invoice final`). Kinds are extension-first (so `.docx` is a document) with magic-byte fallback via `infer` for extensionless or unknown files.
-- **Suggestions from `rules.toml`.** Each inbox row shows its current best match: the destination (`~/Documents/Finance/2026`), the rule name, and whether the file will be renamed. Rules are compiled, validated, and hot-reloaded with last-known-good fallback. A first-run starter file with four example rules is written automatically.
-- **Lazy duplicate detection.** When another tracked file (pending or baseline) or a previously filed copy has the same size, a background worker streams BLAKE3 over the candidates. If the bytes match, the newer pending row gets a blue `Same as name` chip (violet for a filed copy) with the full path on hover. Nothing is hashed until a same-size peer exists, digests are cached in SQLite, zero-byte files are skipped, and detection never blocks the UI or moves anything by itself.
-- **Manual destination picker.** Press `e` (or double-click a row with `No rule`) to choose any folder in the native picker. Drift files the item there with its original name (adding ` (1)` if needed), journals the move, and shows it in the history.
-- **"Always do this" rules.** After a manual filing, the success notice offers an **Always do this** button. It appends a rule to `rules.toml` matching that file's extension (or kind, when there is no extension) to the chosen folder, names it like `TXT files` (or `TXT files 2`), and gives it a priority 10 above the current highest rule so it wins. The combined file is validated before an atomic write, then reloaded immediately.
-- **Trash with undo.** `Delete` moves the selected pending file to the OS recycle bin / trash and leaves a reversible journal entry. `Ctrl+Z` or the History tab's Undo restores the file to its original folder and returns it to the inbox with its original detection time and metadata. Restoration from the recycle bin is implemented on Windows and freedesktop Linux; macOS can trash but cannot programmatically restore (see [Known limits](#known-limits-m3)).
-- **Keyboard-first inbox.** `↑`/`↓` or `j`/`k` select, `Enter` (or double-click) files under the suggestion, `e` opens the destination picker, `Delete` moves to the Trash, `i` ignores (leaving the file in place), `o` opens, `r` reveals in the file manager, `Ctrl+Z` (`⌘Z`) undoes the last move or trash from this session, `1`–`4` switch tabs, and `Esc` closes. A strip under the list always shows the inbox keys and a tooltip on each tab names its digit.
-- **Safe filing.** Approving creates destination folders as needed, renames via `filename` templates when configured, and picks a unique `name (1).ext` instead of overwriting anything. Same-volume moves are a rename; cross-volume moves copy to a temp file beside the destination, flush, check the size, rename into place, and only then remove the source. The same no-replace move is used for manual destinations and undo.
-- **Journaled operations with undo.** Every move and trash is written to the `operations` table before the file is touched and confirmed in one SQLite transaction together with removing the inbox row. Move confirmations also record the filed copy in `filed_files` (with its hash when known) so later arrivals can be recognized as duplicates. Undo restores the original file, re-inserts the pending row with its original metadata, drops the filed-copy record, and removes empty destination folders the move created. Interrupted moves and trashes are recovered at startup; ambiguous ones are marked `failed` for inspection.
-- **History tab.** Lists the 100 most recent moves and trashes, newest first, with the file name, destination (or "Moved to the Trash"), rule name when a rule chose the destination, relative time, and status chips for undone, failed, or in-progress entries. Each completed entry has an **Undo** button that works across restarts, not just this session; the session's `Ctrl+Z` stack remains alongside it.
-- **Rules tab.** Lists the active rules in evaluation order with priority, matcher summary, and destination templates; shows load errors while noting that the previous rules are still active; and offers **Reload**, **Reveal**, and **Edit rules.toml**. A small alert dot on the tab appears when the file needs attention.
-- **Launch at login.** The switch under **Folders** and the tray's checkable _Launch at login_ item call the same autostart plugin, stay in sync, and reflect the real OS registration. If the OS refuses the change, the switch and check mark snap back and an error notice explains why.
-- **Pause is real.** Pausing drops queued checks and ignores file events, including when starting paused. Resuming reconciles, so files that arrived during the pause appear without being lost. Rules still reload while paused.
-- **Offline reconciliation.** On startup/resume, every folder is diffed against the database: files that arrived while Drift was closed enter the inbox (after settling if just written), vanished pending files are forgotten, changed pending files re-enter the gate, and baseline edits are absorbed silently. Pending files and their ids survive restarts.
-- **Single instance, defensive config, rolling logs** as in M0–M2.
+Installers are produced by the release workflow when a version tag (`v*`) is pushed and are attached to the repository's **Releases** page. Picking the right file:
 
-## Getting started
+| Platform | Files | Notes |
+| -------- | ----- | ----- |
+| Windows 10/11 | `Drift_*_x64-setup.exe` (NSIS) or `Drift_*_x64_en-US.msi` | Installs for all users into `Program Files\Drift` (administrator prompt). Installs the WebView2 runtime if missing. |
+| macOS 10.15+ | `Drift_*.dmg` | Built for the runner's architecture. Not signed or notarized: the first launch needs **right-click → Open** (or System Settings → Privacy & Security → Open Anyway). Tray-only: no Dock icon. |
+| Linux x86_64 | `drift_*_amd64.deb` or `Drift_*_amd64.AppImage` | `.deb` for Debian/Ubuntu; AppImage for other distributions. |
 
-Prerequisites:
+> Builds are unsigned. Windows may show a SmartScreen warning ("More info → Run anyway"); macOS Gatekeeper needs the right-click → Open step above. Verify you downloaded installers from this repository's Releases page.
 
-- Rust stable (1.90 or newer; required by the global-shortcut plugin) and Cargo.
-- Node.js 22.12 or newer (CI uses 24) with npm.
-- **Linux only**: WebKitGTK 4.1, GTK 3, AppIndicator, and friends. On Ubuntu 24.04:
+### Windows
 
-  ```sh
-  sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-    librsvg2-dev libxdo-dev libssl-dev libgtk-3-dev patchelf
-  ```
+Run the `.exe` installer and approve the elevation prompt; it installs Drift for all users under `Program Files\Drift`, adds a **Drift** Start Menu folder (the finish page can also add a desktop shortcut), and registers an uninstaller under **Settings → Apps**. The `.msi` does the same through Windows Installer. A per-machine install avoids clashing with Drift's per-user data folder (`%LOCALAPPDATA%\Drift`). Uninstalling removes the program and its autostart entry but leaves your database and rules; delete the data folders yourself if you want a clean slate.
 
-- **Windows**: the MSVC build tools are recommended. A MinGW-w64 GNU toolchain
-  (`stable-x86_64-pc-windows-gnu`, with `gcc` and `windres` on `PATH`) also builds and
-  runs the app, which is how it was developed on the machine that had no MSVC linker.
+### macOS
+
+Open the `.dmg`, drag **Drift** into **Applications**, then right-click Drift in Applications and choose **Open** the first time. Drift has no Dock icon; after launch look for its tray icon in the menu bar. Because the build is unsigned, macOS may ask you to confirm in **System Settings → Privacy & Security** instead. To remove Drift, quit it from the menu bar and drag it from Applications to the Trash; your data stays in `~/Library/Application Support/Drift`.
+
+### Linux
+
+**.deb (Ubuntu 24.04 / Debian-based):**
 
 ```sh
-cd apps/desktop
-npm install
-npm run tauri dev      # run with hot reload
-npm run tauri build    # produce installers under target/release/bundle/
+sudo apt install ./drift_*_amd64.deb
 ```
 
-`npm run tauri build -- --no-bundle` builds the release executable without packaging it.
+The package declares its runtime dependencies (`libwebkit2gtk-4.1-0`, `libgtk-3-0`, `libayatana-appindicator3-1`, `librsvg2-2`). Launch **Drift** from your applications menu or run `drift-desktop`.
 
-> Use the Tauri CLI commands above for runnable builds. A plain `cargo build` does not enable the `custom-protocol` feature that Tauri 2 uses to embed the frontend, so it produces a development binary that tries to load `http://localhost:1420` and shows a "connection refused" page without `npm run dev` running. Cargo commands such as `cargo test` and `cargo clippy` are unaffected.
+**AppImage (any glibc distribution):**
+
+```sh
+chmod +x Drift_*_amd64.AppImage
+./Drift_*_amd64.AppImage
+# If FUSE 2 is not installed:
+./Drift_*_amd64.AppImage --appimage-extract-and-run
+```
+
+- **GNOME tray icon:** GNOME needs the AppIndicator extension (`gnome-shell-extension-appindicator`, often preinstalled on Ubuntu). Install/enable it and log out and back in if the tray icon does not appear. Other desktops (KDE, Xfce, Cinnamon, MATE) support tray icons natively with AppIndicator.
+- **Wayland:** there is no global hotkey. See [Wayland and shortcut fallback](#wayland-and-shortcut-fallback); bind a desktop shortcut to `drift-desktop --toggle`.
+- Drift's frameless transparent palette needs a compositor; every mainstream desktop has one.
+
+### From source
+
+See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+
+## Quick start
+
+1. Launch Drift. It starts quietly in the tray/menu bar with no window.
+2. Open the palette:
+   - **Windows/Linux X11:** `Ctrl+Shift+Space`
+   - **macOS:** `⌘⇧Space`
+   - Or left-click the tray icon (Windows/macOS), choose **Open Drift** from the tray menu, or run `drift-desktop --toggle`.
+3. On first run, choose **Add folder…** and pick a folder where files pile up (Downloads, Desktop, a synced folder).
+4. Drop or download a new file there. When it finishes writing, it appears in **Inbox** with a suggested destination and rule name.
+5. Press `Enter` to file it, or `e` to send it somewhere else.
+
+## Keyboard
+
+### Inbox
+
+| Key | Action |
+| --- | ------ |
+| `↑` / `k`, `↓` / `j` | Move the selection |
+| `Enter` | File the selected item at its suggested destination |
+| `e` | Choose any destination folder in the native picker |
+| `Delete` | Move the selected item to the OS Trash (undo restores it) |
+| `i` | Ignore: remove from the inbox, leaving the file where it is |
+| `o` | Open the file with the default application |
+| `r` | Reveal the file in the file manager |
+| `Ctrl+Z` / `⌘Z` | Undo the last move or trash made in this session |
+| `Esc` | Close the palette |
+
+Double-clicking a row files it under its suggestion, or opens the destination picker when the row says `No rule`.
+
+### Everywhere
+
+| Key | Action |
+| --- | ------ |
+| `1` | Inbox |
+| `2` | Folders |
+| `3` | Rules |
+| `4` | History |
+| `Ctrl+Z` / `⌘Z` | Undo the last session move or trash from any tab |
+| `Esc` | Close the palette |
+
+While a button has keyboard focus, `Enter`/`Space` activate that button as usual; press `Esc` or click elsewhere to return to the shortcuts.
 
 ## Using Drift
 
-- Toggle the palette with the hotkey or a left-click on the tray icon. `Esc`, a click outside, or `Esc Close` dismisses it.
-- The header has four tabs: **Inbox** (with pending count), **Folders** (with watched count), **Rules** (with an alert dot if the rules file has a problem), and **History**. A status pill shows `N to review`, `Watching N folders`, `Paused`, `No folders watched`, or `Tray only`. Press `1`, `2`, `3`, or `4` to switch tabs.
-- **Inbox keys:** `↑`/`k` and `↓`/`j` move the selection, `Enter` files the selected item under its suggestion, `e` opens the destination picker, `Delete` moves it to the Trash, `i` ignores it (the file stays where it is on disk), `o` opens it, `r` reveals it in the file manager, `Ctrl+Z`/`⌘Z` undoes the last move or trash made in this session, and `Esc` closes the palette. Double-clicking a row files it when it has a suggestion, or opens the destination picker when it shows `No rule`.
-- **If no rule matches:** the row shows an amber `No rule` pill. `Enter` explains that in a notice and points to `e`; `e` or double-click lets you choose a folder directly.
-- **Manual filing + Always do this:** after choosing a destination, the success notice shows where the file went with an **Always do this** button. Clicking it adds and activates a rule for that extension or kind; the notice then names the new rule and folder. The rule is also visible in the Rules tab and can be edited or removed in `rules.toml`. Cancelling the folder dialog leaves the item untouched.
-- **After filing:** a success notice shows the destination (and the new name if a filename template or collision suffix applied). The move joins the session's undo stack; undo works from any tab as long as the palette remains open.
-- **Trash:** `Delete` moves the file to the OS recycle bin and shows a notice. The removed row disappears immediately; the history entry has a trash-can icon. `Ctrl+Z` (or **Undo** in History) brings the file back from the Trash and returns it to the inbox.
-- **Duplicates:** a blue `Same as name` chip means the file is byte-identical to a tracked file in a watched folder (baseline or pending); a violet chip means it matches a previously filed copy. The chip's tooltip shows that file's full path. Between two identical pending files, only the newer one is flagged as a duplicate of the older/baseline; identical earlier files are still usable normally. Hashing happens in the background, so a chip can appear a moment after a row does.
-- **Undo checks:** undo refuses with a clear message if the original path is occupied again, the filed file is no longer at its destination, the original folder is missing or no longer watched, the trashed item is no longer in the recycle bin, or the operation is no longer available.
-- **Folders tab:** **Add folder…**, **Remove** (also forgets that folder's pending items), `Not found` for missing directories, and the **Launch at login** switch.
-- **History tab:** every move and trash, newest first, up to 100 entries. Done rows show an **Undo** button; undone, failed, and in-progress rows are marked with chips. A move names the rule that chose its destination, or just shows the destination for manual filings; a trash with no destination is described in words.
-- **Rules tab:** **Reload** forces an immediate re-read (saving the file already hot-reloads after a 250 ms pause), **Reveal** shows the file in the file manager, and **Edit rules.toml** opens it in the default editor (creating the starter file first if needed).
+### Inbox and suggestions
 
-### rules.toml
+Each row shows the file name, watched folder, type, size, and when it arrived. On the right you see:
 
-Stored in the config directory next to `settings.json` (`%APPDATA%\Drift\rules.toml` on Windows). A missing file means "no rules". The app creates a commented starter with four rules on first run:
+- a teal destination pill like `~/Documents/Finance/2026` with the matching rule name below it; if the target name changes (filename template or a collision suffix), the note says `as new-name.pdf`;
+- or an amber **No rule** pill when nothing matches yet — press `e` to file it manually.
+
+If no rule matches and you press `Enter`, a notice explains that and points you to `e`.
+
+### Duplicate files
+
+When another tracked file (an existing file or pending arrival in a watched folder) or a previously filed copy has the same size, Drift hashes the candidates in the background with BLAKE3. If the bytes match, the newer pending file gets a chip:
+
+- blue **Same as name** — identical to a tracked file (baseline or pending) in a watched folder;
+- violet **Same as name** — identical to a previously filed copy.
+
+Hover the chip for the matching file's full path. Duplicate chips are informational: you can still file, ignore, or trash the file. Hashing only happens for same-size candidates, is cached, and zero-byte files are skipped.
+
+### Filing manually and “Always do this”
+
+Press `e` (or double-click a `No rule` row) to open the native folder picker, choose a destination, and Drift moves the file there keeping its name (adding ` (1)` before the extension if something with that name already exists). The success notice shows where it went and offers an **Always do this** button.
+
+Clicking **Always do this** adds a rule to `rules.toml` that sends files with that extension (or kind, for files without an extension) to the chosen folder. For example, filing `notes.txt` into `~/Notes` creates a rule named `TXT files` with destination `{{home}}/Notes` and a priority 10 above every existing rule, so it wins. Similar rules for the same extension are numbered (`TXT files 2`). The new rule is validated, written, and active immediately; it appears in **Rules** and can be edited or removed in `rules.toml`.
+
+Because the learned rule matches every file with that extension or kind, it may offer the destination for more files than the one you filed. Narrow or delete it in `rules.toml` if that is too broad. If `rules.toml` currently contains an error, learning a rule reports the error and leaves the file unchanged; fix the rule file first.
+
+### Trash, undo, and History
+
+- **`Delete`** moves the selected pending file to the system Trash/Recycle Bin. The row leaves the inbox and a notice confirms it. `Ctrl+Z` or History Undo restores the file to its original folder and returns it to the inbox. Works on Windows and freedesktop Linux. **On macOS**, trashing works but programmatic restore is not supported: Undo reports that and you can use Finder's **Put Back** instead.
+- **History** (tab `4`) lists the latest 100 moves and trashes, newest first. Each row shows the file name, where it went (or that it was moved to the Trash), the choosing rule if any, relative time, and status chips for **Undone**, **Failed**, or **In progress**. Completed rows have an **Undo** button that works across restarts, not just the current session.
+- **Undo refuses safely** when it cannot restore exactly: the original folder is missing or no longer watched, a file already occupies the original name, the filed file is missing from its destination, or the trashed item is no longer in the recycle bin. The notice explains which check failed, and the file is left where it is.
+- **Undo is not a backup.** Undoing several moves that created the same new folder can leave that empty folder behind.
+
+### Folders and Launch at login
+
+**Folders** lists each watched folder with its path. Files already there when you add a folder become a silent baseline: they are not queued, but they are used for duplicate detection. Only direct children are watched (subfolders are not scanned). A yellow **Not found** chip marks a folder that is temporarily missing; returning it restores watching. **Remove** stops watching and forgets that folder's pending inbox items without touching files on disk.
+
+The **Launch at login** switch starts Drift quietly in the tray when you sign in. It stays in sync with the checkable _Launch at login_ item in the tray menu and reflects the real OS registration. Drift registers whichever executable is currently running; if you move the app, turn the switch off and on again.
+
+### Rules
+
+**Rules** shows the active rules in evaluation order (highest priority first; ties go to the rule listed first) with their priority, matcher summary, destination template, and optional filename template. **Reload** re-reads the file immediately (saving in an editor already hot-reloads within about a quarter second), **Reveal** shows it in the file manager, and **Edit rules.toml** opens it in your default editor. If the file has a problem, an alert dot appears on the tab, the Rules view explains the error, and Drift keeps using the previous valid rules until the file is fixed. Deleting `rules.toml` leaves Drift with no rules (and a starter file is recreated on the next launch).
+
+### Pause
+
+The tray menu toggles **Pause watching / Resume watching**. While paused, Drift ignores filesystem events and drops queued checks; new files are not lost. Resuming reconciles every folder, so files that arrived during the pause appear in the inbox. The tray tooltip shows `Drift — paused` or `Drift — paused · N to review`. Rules still reload while paused.
+
+## Wayland and shortcut fallback
+
+On Wayland, compositors do not let regular apps register system-wide hotkeys. Drift starts in the tray when possible, and its palette shows a persistent amber note with the status pill **No hotkey**:
+
+> Wayland doesn’t allow global hotkeys. Open Drift from the tray, or bind a desktop shortcut to run drift-desktop --toggle.
+
+`drift-desktop --toggle` opens the palette immediately when Drift is not running, and shows/refocuses the palette of the already-running instance. Bind it to a compositor shortcut:
+
+- **GNOME:** Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts → **+**. Name it `Drift`, set the command to `drift-desktop --toggle` (use the full path to the AppImage if you use one), and assign your preferred shortcut (for example `Super+Space` if unused).
+- **KDE Plasma:** System Settings → Keyboard → Shortcuts → Custom → **Edit → New → Command or Script**, command `drift-desktop --toggle`, then assign a key.
+- **Sway/Hyprland/other compositors:** bind your shortcut key to `exec drift-desktop --toggle` (or the AppImage path).
+
+The same banner appears on Windows, macOS, or X11 when the configured hotkey could not be registered because another app already owns it. In that case use the tray icon, choose a different `hotkey` in `settings.json` and restart Drift, or bind a system shortcut to `drift-desktop --toggle`.
+
+If the tray icon is missing on GNOME, install/enable the AppIndicator extension and make sure `libayatana-appindicator3-1` is installed (the `.deb` does this for you), then log out and back in. `--toggle` also works when no tray is visible, as long as Drift is running (for example started via **Launch at login**).
+
+## rules.toml
+
+Stored next to `settings.json` in Drift's config folder (`%APPDATA%\Drift\rules.toml` on Windows, `~/Library/Application Support/Drift/rules.toml` on macOS, `~/.config/drift/rules.toml` on Linux). On first run Drift writes a commented starter with four example rules:
 
 ```toml
 [[rules]]
@@ -89,27 +179,27 @@ match = { kind = ["image"], name_glob = "Screen*shot*" }
 destination = "{{home}}/Pictures/Screenshots"
 ```
 
-**Fields**
+### Fields
 
 | Field | Required | Meaning |
 | ----- | -------- | ------- |
 | `name` | yes | Unique (case-insensitively), non-empty, no path separators or control characters. Shown in the palette. |
 | `priority` | no | Integer, default `0`. Higher wins. Ties go to the rule declared first in the file. |
 | `match` | yes | Inline table or `[rules.match]` sub-table with at least one matcher; everything listed must apply (AND). |
-| `destination` | yes | Absolute path or a template starting with `{{home}}` (or a drive/root prefix). `/` separators are converted for Windows. |
+| `destination` | yes | Absolute path or a template starting with `{{home}}` (or a drive/root prefix). `/` separators are converted for Windows. Missing folders are created when a file is filed there. |
 | `filename` | no | Template for the name at the destination. Omit to keep the original name. Must not contain `/` or `\`. If a template renders empty, the original name is kept. |
 
-**Matchers**
+### Matchers
 
 | Matcher | Example | Semantics |
 | ------- | ------- | --------- |
 | `ext` | `["pdf", "docx"]` | Any listed extension, case-insensitive, leading dot optional; single extensions only. |
-| `kind` | `["image", "archive"]` | Any of `image`, `document`, `archive`, `installer`, `audio`, `video`, `code`, `other`. |
+| `kind` | `["image", "archive"]` | Any of `image`, `document`, `archive`, `installer`, `audio`, `video`, `code`, `other`. Determined by extension first, with file-signature detection for extensionless or unknown files. |
 | `name_regex` | `"(?i)invoice\|receipt"` | Rust `regex` expression tested against the whole file name (extension included). No lookaround or backreferences. |
 | `name_glob` | `"Screen*shot*"` | Case-insensitive glob against the whole file name. |
 | `size_min` / `size_max` | `"500 KB"`, `"2 GB"` | Inclusive bounds. Plain integers are bytes; strings accept `B`, `KB`, `MB`, `GB`, `TB` (1024-based, decimals allowed like `"1.5 MB"`). |
 
-**Templates**
+### Templates
 
 | Placeholder | `destination` | `filename` | Value |
 | ----------- | :-----------: | :--------: | ----- |
@@ -119,9 +209,11 @@ destination = "{{home}}/Pictures/Screenshots"
 | `{{ext}}` | no | yes | Lowercased original extension without dot (empty if none). |
 | `{{rule}}` | no | yes | The rule's `name`. |
 
-Unknown fields, unknown placeholders or kinds, invalid regex/glob, bad sizes, relative destinations, duplicate names, and empty `match` tables are rejected with an error naming the rule. Saving a broken file shows the error in the Rules tab with a dot on the tab, keeps the previous rules active, and clears the error automatically once the file is valid again. Deleting `rules.toml` switches to an empty rule set.
+Unknown fields, unknown placeholders or kinds, invalid regex/glob, bad sizes, relative destinations, duplicate names, and empty `match` tables are rejected with an error naming the rule.
 
-**Rules learned with "Always do this"** are appended as ordinary `[[rules]]` entries. A `notes.txt` filed to `~/Notes` becomes:
+### Rules learned with “Always do this”
+
+They are appended as ordinary `[[rules]]` entries. Filing `notes.txt` into `~/Notes` produces:
 
 ```toml
 [[rules]]
@@ -131,11 +223,11 @@ match = { ext = ["txt"] }
 destination = "{{home}}/Notes"
 ```
 
-The destination is written as `{{home}}/...` when the chosen folder is inside your home directory, otherwise as an absolute path with `/` separators. The rule matches every file with that extension (or that kind, for extensionless files, e.g. `Image files`), so it can affect more files than the one you filed; edit `rules.toml` to narrow it. Each learned rule gets a priority 10 above the highest rule in the active set (at least 10), so it wins ties and old rules until you change it. Names are numbered (`TXT files 2`) when the base name is taken. The rule is only appended when the existing file plus the new block parses and validates; a broken existing file, or a destination path containing template braces, produces an error notice and no change.
+The destination becomes `{{home}}/...` when the chosen folder is inside your home directory; otherwise it is an absolute path with `/` separators. The rule matches every file with that extension, or every file of that kind when there is no extension (`Image files`), and its priority is 10 above the highest rule in the active set (at least 10). Names get numeric suffixes (`TXT files 2`) on collision.
 
-### settings.json
+## settings.json
 
-Stored in the config directory (`%APPDATA%\Drift\settings.json` on Windows):
+Stored in the config folder (`%APPDATA%\Drift\settings.json` on Windows):
 
 ```json
 {
@@ -144,124 +236,56 @@ Stored in the config directory (`%APPDATA%\Drift\settings.json` on Windows):
 }
 ```
 
-| Field    | Meaning |
-| -------- | ------- |
-| `hotkey` | Global shortcut in Tauri accelerator syntax: modifiers (`CommandOrControl`, `Ctrl`, `Alt`, `Shift`, `Super`) joined with `+` to a key name (`Space`, `D`, …), no spaces. **Changing it requires restarting Drift.** |
-| `paused` | Set by the tray menu; preserved across restarts. |
+| Field | Meaning |
+| ----- | ------- |
+| `hotkey` | Global shortcut in Tauri accelerator syntax: modifiers (`CommandOrControl`, `Ctrl`, `Alt`, `Shift`, `Super`) joined with `+` to a key name (`Space`, `D`, …), no spaces. **Restart Drift after changing it.** |
+| `paused` | Set by the tray menu, preserved across restarts. |
 
-Blank, whitespace-padded, or unusable hotkeys fall back to the default. A file that is not valid JSON is renamed to `settings.json.invalid` and defaults are used. If the OS refuses the shortcut (already in use, or Wayland), the app starts tray-only and the palette says "Tray only".
-
-Launch at login is stored by the OS (Windows `Run` registry entry, macOS Launch Agent, Linux XDG autostart entry), not in `settings.json`. Drift reads the real OS state at startup.
-
-## How it's put together
-
-| Path | What it does |
-| ---- | ------------ |
-| `crates/drift-core` | Pure domain types and rules: `Settings`, `AppStatus`, `WatchedFolder`, `InboxItem`, `SuggestionView`, `DuplicateView`, `FiledFile`, `TrashedFile`, `HistoryEntry`, `RuleSet`, `RulesState`, `FileKind`, tokenizing, ignored-name rules, template parsing/rendering, validation, evaluation, and the starter `rules.toml`. No Tauri, SQLite, or OS APIs. |
-| `crates/drift-platform` | OS-facing helpers: per-user directories, atomic settings and text writes, file probing (`infer` magic fallback), streaming BLAKE3 hashing, recycle-bin move/restore (`trash`), and filesystem operations — unique collision planning, no-replace moves with cross-volume copy fallback, missing/empty directory helpers. |
-| `crates/drift-store` | SQLite via bundled `rusqlite` (WAL, foreign keys, `user_version` migrations to v3, refuses newer schemas). Tables: `watched_folders`, `files` (baseline/pending rows with tokens and lazy `content_hash`), `suggestions` (forward table), `operations` (journal: `pending` → `done` / `undone` / `failed`, kinds `move` and `trash`), and `filed_files` (one record per filed copy: path, original name, size, lazy hash, filing time, operation id). |
-| `crates/drift-service` | The `drift-engine` thread plus one `drift-hash` worker: owns the store, the `notify` watcher (watched folders plus the rules directory), rules loading, the stability gate, suggestions, duplicate detection, approve/manual-file/ignore/trash/open, generic undo, rule learning, history, crash recovery, and reconciliation. Exposes `Library`. See [its README](crates/drift-service/README.md). |
-| `apps/desktop` | Svelte 5 + TypeScript + Vite frontend with four tabs (Inbox, Folders, Rules, History), keyboard-first inbox, duplicate chips, action strip, notices with follow-up actions, and the autostart switch. `src-tauri` is the thin Tauri v2 shell: tray with checkable launch item, hotkey, single instance, dialog + opener + autostart plugins, logging, state, IPC commands. |
-| `.github/workflows/ci.yml` | Matrix CI on Ubuntu 24.04, Windows, and macOS. |
-
-**Pipeline.** `notify` events for direct children of watched folders → ignored names dropped → new paths become candidates due after `settle` (change events debounce the deadline) → when the due check sees an unchanged size+mtime snapshot, `probe_file` extracts metadata and the row is inserted as `pending` → the engine pushes a fresh inbox snapshot with each item's current suggestion, duplicate match, and lazily queues any needed hashes → the Tauri layer updates cached counts and the tray tooltip, emits `inbox-changed` / `history-changed` / `status-changed`, and the palette re-renders. Deleting a pending file starts a short `remove_grace` timer before the row is forgotten, so atomic replaces don't flicker.
-
-**Duplicate detection.** When the inbox is snapshotted, each pending row with a non-zero size asks the store for active (pending/baseline) files and filed copies with the same size. If there are none, nothing happens. Otherwise the engine queues at most one BLAKE3 job per owner/id/size/metadata stamp for the row and every candidate whose hash is not cached; the `drift-hash` thread streams each file and posts the digest back. The engine verifies the row still matches the job (path, size, stamp), caches the hash, and republishes the inbox. A row is flagged only when its digest equals a candidate's: baselines (any), older pending files, then filed copies, in that order. Each candidate is queued at most once per owner/id/size/metadata stamp; hash errors are logged and left uncached, retried only if the file's metadata changes.
-
-**Approving or manually filing a file.** Evaluate rules (approve only) → create missing destination folders (recorded for undo) → pick a unique target name → journal a `pending` `move` operation with every field needed to finish or reverse it, including the pending row's cached hash if known → move with `move_no_replace` → in one transaction delete the pending row, insert the `filed_files` record, and mark the operation `done` → publish inbox + history. A manual filing skips rule evaluation, accepts only an existing destination folder, uses the original name as the base, and records the rule name `Manual`. A failure before confirmation rolls the file and folders back so the journal and inbox agree. On startup, pending moves are reconciled against the filesystem: destination present + source gone means finish it (and record the filed copy); source present + destination gone means discard it and clean up empty folders; anything ambiguous becomes `failed`.
-
-**Trash.** `Delete` checks the file is still present, journals a `pending` `trash` operation with the pending row's metadata, and calls the OS recycle bin via the `trash` crate. On success one transaction deletes the pending row and marks the operation `done`. If trashing fails, the journal entry is removed and the item stays pending. If confirmation fails after the trash call, Drift tries to restore the file from the bin and remove the journal entry; otherwise startup recovery finishes the operation. Undo locates the newest matching trashed item (same name and original parent folder), restores it, checks it landed at the original path, then atomically marks the operation `undone` and re-inserts the pending row.
-
-**Undo (moves and trash).** `undo_operation` accepts any operation id in the `done` state. A move must still have its file at the destination, a free original path, and a watched, present original folder; the file moves back with `move_no_replace`, then one transaction marks the operation `undone`, deletes its `filed_files` row, and re-inserts the pending inbox row with the original metadata and detection time; empty folders the move created are removed. A trash uses the recycle-bin restore path, then the same transaction (without a filed record). Any failure rolls the filesystem back to where it was so the operation remains undoable. Both the History Undo button and the session `Ctrl+Z` stack call this command.
-
-**Rules loading and learning.** The engine watches the config directory non-recursively and treats events for `rules.toml` as a 250 ms-debounced reload (even while paused). `RuleSet::parse` reports TOML and validation errors; `validate_paths` checks that every destination resolves to an absolute path for the real home directory. A reload that fails keeps the last good `RuleSet` and publishes only the error; a successful reload publishes the new rules and a refreshed inbox so suggestions change immediately. The starter file is written at startup before the engine starts watching, using a temp file + rename. "Always do this" builds a new rule block from the manual operation's payload (extension or kind, destination folder converted to a template), validates the existing file plus the block, writes it atomically, and reloads immediately.
-
-**M3 IPC contract** (desktop → Tauri):
-
-| Kind | Name | Payload / args | Purpose |
-| ---- | ---- | -------------- | ------- |
-| Command | `get_status` | → `AppStatus` | Paused, hotkey, counts, hotkey-registered, and `autostartEnabled`. |
-| Command | `get_inbox` | → `InboxItem[]` | Pending items with suggestions and duplicate matches. |
-| Command | `get_watched_folders` | → `WatchedFolder[]` | Watched folders and missing flags. |
-| Command | `add_watch_folder` / `remove_watch_folder` | `{ path }` / `{ id }` | Manage watched folders. |
-| Command | `set_paused` | `{ paused }` | Persist and apply pause/resume. |
-| Command | `get_rules` | → `RulesState` | Active rules in evaluation order plus the last load error. |
-| Command | `reload_rules` | — | Force an immediate re-read of `rules.toml`. |
-| Command | `approve_file` | `{ id }` → `FiledFile` | File a pending item under its suggestion. |
-| Command | `file_to_folder` | `{ id, destination }` → `FiledFile` | Manually file a pending item to a chosen folder. |
-| Command | `ignore_file` | `{ id }` | Drop a pending item; the file stays on disk. |
-| Command | `trash_file` | `{ id }` → `TrashedFile` | Move a pending item to the OS recycle bin. |
-| Command | `undo_operation` | `{ operationId }` | Reverse a completed move or trash (replaces M2 `undo_move`). |
-| Command | `get_history` | → `HistoryEntry[]` | Latest 100 journal entries, newest first. |
-| Command | `learn_rule_from_operation` | `{ operationId }` → rule name | Append a rule for a manual filing to `rules.toml`. |
-| Command | `set_autostart` | `{ enabled }` | Register or remove Drift from the OS login items. |
-| Command | `open_inbox_file` / `reveal_inbox_file` | `{ id }` | Open or reveal a pending item via the opener plugin (Rust-side only). |
-| Command | `open_rules_file` / `reveal_rules_file` | — | Open `rules.toml` in the default editor or show it in the file manager, creating the starter if needed. |
-| Command | `hide_palette` / `set_modal_open` | — / `{ open }` | Hide the palette; suppress click-away hiding while a native dialog is open. |
-| Event | `palette-shown` | — | Palette became visible; reset the view and refresh. |
-| Event | `status-changed` | `AppStatus` | Counts, pause state, hotkey state, or autostart changed. |
-| Event | `inbox-changed` | `InboxItem[]` | A complete fresh inbox snapshot (including duplicate matches). |
-| Event | `folders-changed` | `WatchedFolder[]` | A complete folder list. |
-| Event | `rules-changed` | `RulesState` | Rules reloaded or their error changed. |
-| Event | `history-changed` | `HistoryEntry[]` | A move, trash, or undo changed the journal. |
-
-**Testing.** 81 tests pass across the workspace (one additional real-recycle-bin test is ignored by default). `drift-core`: rule parsing/validation errors, matcher semantics, priority and declaration-order tie-breaking, template rendering and fallbacks, size parsing/formatting, starter rules, file kinds/tokens/ignored names, settings, status, inbox/history/trash DTO serialization. `drift-platform`: settings recovery, paths, probing, streaming BLAKE3 hashing, unique-name planning, no-replace moves, copy fallback, atomic text writes, missing/empty directory helpers. `drift-store`: migrations to v3, repositories, operation journal transitions, filed-copy records and hash caching/invalidation, history listing. `drift-service`: 4 unit tests for learned-rule rendering/escaping and destination templates, plus 12 headless integration tests against real temporary folders and OS events covering the M1/M2 guarantees and M3's lazy duplicate detection (watched baseline and filed copies, same-size-different-bytes negatives), manual filing plus "Always do this" numbering/priority/winning suggestions, history entries, undo of rule/manual moves, and invalid manual destinations. The ignored test (`cargo test -p drift-service --test library -- --ignored`) moves a real file to the OS recycle bin on Windows and restores it twice via undo. `drift-desktop` covers shortcut parsing and palette placement math; autostart and the Tauri event wiring are compile-checked and smoke-tested in the running app.
+Invalid, blank, or unusable hotkeys fall back to the default. A file that is not valid JSON is renamed to `settings.json.invalid` and defaults are used. Launch-at-login is stored by the OS, not in this file.
 
 ## Where data lives
 
 | Kind | Windows | macOS | Linux |
 | ---- | ------- | ----- | ----- |
 | Config (`settings.json`, `rules.toml`) | `%APPDATA%\Drift` | `~/Library/Application Support/Drift` | `$XDG_CONFIG_HOME/drift` or `~/.config/drift` |
-| Data (`drift.db`, logs) | `%LOCALAPPDATA%\Drift` | `~/Library/Application Support/Drift` | `$XDG_DATA_HOME/drift` or `~/.local/share/drift` |
+| Data (`drift.db`, `logs/`) | `%LOCALAPPDATA%\Drift` | `~/Library/Application Support/Drift` | `$XDG_DATA_HOME/drift` or `~/.local/share/drift` |
 | Cache (regenerable) | `%LOCALAPPDATA%\Drift` | `~/Library/Caches/Drift` | `$XDG_CACHE_HOME/drift` or `~/.cache/drift` |
 
-Logs are daily files named `drift.YYYY-MM-DD.log` in `<data>/logs`, with the newest seven kept. Set `RUST_LOG` to change verbosity (for example `RUST_LOG=debug`).
+Logs are daily files named `drift.YYYY-MM-DD.log` in `<data>/logs`; the newest seven are kept. Set `RUST_LOG=debug` for more detail.
 
-## Development
+**Backup and upgrade:** quit Drift from the tray first, then copy `rules.toml`, `settings.json`, and `drift.db` (if present, also `drift.db-wal` and `drift.db-shm`) to a safe place. Installed versions share the same data folders, so rules, settings, history, and the inbox carry across upgrades. The database schema upgrades automatically when a newer Drift opens it; older Drift versions refuse to open a newer schema rather than damaging it.
 
-```sh
-# Frontend (apps/desktop)
-npm run check          # svelte-check
-npm run build          # emits apps/desktop/dist, which the desktop crate embeds
+## Troubleshooting
 
-# Rust (repository root)
-cargo fmt --all
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-# Optional, touches the real recycle bin:
-cargo test -p drift-service --test library -- --ignored
-```
+| Symptom | What to do |
+| ------- | ---------- |
+| Palette doesn't open with the hotkey | Check the amber note at the top of the palette. Another app may own the shortcut, or you are on Wayland (no global hotkeys). Use the tray icon or bind a desktop shortcut to `drift-desktop --toggle`. |
+| GNOME: no tray icon | Install/enable the AppIndicator extension (`gnome-shell-extension-appindicator`), install `libayatana-appindicator3-1`, then log out and back in. `--toggle` works without a tray while Drift is running. |
+| Wayland: want a shortcut | Bind `drift-desktop --toggle` in your desktop's custom shortcuts (see [Wayland](#wayland-and-shortcut-fallback)). |
+| Files don't appear in Inbox | Make sure they are direct children of a watched folder (not inside a subfolder), not on the ignored list (partial-download names, dotfiles, `~$` lock files), and that writing has stopped for about a second. Check the folder isn't marked **Not found**. |
+| Rules file error | Fix the error shown in the Rules tab; Drift keeps using the previous valid rules and clears the alert when the file is valid again. |
+| AppImage won't start | Install FUSE 2 or run it with `--appimage-extract-and-run`. |
+| Blank or transparent palette on Linux | Make sure a compositor is running. |
+| macOS: "Drift is damaged" or unidentified developer | The build is unsigned: right-click Drift in Applications → **Open** (or allow it under Privacy & Security), not double-click. |
+| macOS: Undo says restoring from the Trash isn't supported | Use Finder's **Put Back** for trashed files. Moves still undo normally. |
+| Launch at login stopped working after moving the app | Toggle **Launch at login** off and on again. |
+| Windows SmartScreen warning | Unsigned build: **More info → Run anyway** if you trust the downloaded file. |
 
-The frontend must be built before any Cargo command that compiles `drift-desktop`, because `tauri::generate_context!` embeds `apps/desktop/dist` at compile time. The CI workflow does this in that order.
+## Known limits
 
-## Roadmap
+- **Wayland has no global hotkey.** Use the tray or a desktop shortcut running `drift-desktop --toggle`; the palette shows this guidance automatically.
+- **macOS cannot restore trashed files through Drift.** Trashing works; use Finder's **Put Back** to undo it. Undo for moves works normally.
+- **Builds are unsigned** (no Windows code-signing certificate, no Apple Developer ID or notarization). macOS needs right-click → Open; Windows may show SmartScreen.
+- **Duplicate detection is lazy and size-gated.** Files are hashed only when another tracked or filed file has the same size, so chips appear asynchronously; zero-byte files are skipped. A silent content rewrite that keeps both size and modification time can keep a cached hash stale. Duplicate chips never block any action.
+- **History keeps the latest 100 moves and trashes** with no search or clear button. `Ctrl+Z` only covers the current session; History Undo works across restarts while the entry is still listed.
+- **“Always do this” rules are broad**: every file with that extension or kind goes to the chosen folder and the rule outranks existing rules until edited in `rules.toml`.
+- Watching is non-recursive and only new arrivals are queued; files already present when a folder is added stay a silent baseline (but are used for duplicate detection). Editing a baseline file does not queue it. A file that grows forever without a temporary extension stays out of the inbox.
+- Undo refuses rather than overwrite when the original name is occupied or files are missing; undoing several moves that shared a newly created folder can leave that empty folder behind.
+- On Linux, global hotkeys are X11-only (XWayland sessions may vary); transparency needs a compositor; GNOME needs the AppIndicator extension for a tray icon.
+- macOS and Linux builds are compiled, linted, tested headlessly, and bundled in CI; real-hardware tray/hotkey/UI smoke tests are still Windows-first. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
-| Milestone | Scope |
-| --------- | ----- |
-| **M0 — Skeleton** (done) | Workspace, Tauri + Svelte shell, tray, global hotkey, palette overlay, single instance, settings, SQLite bootstrap, logs, three-OS CI. |
-| **M1 — Watch & list** (done) | Folder management, debounced watcher with a file-stability gate, metadata extraction, schema for watched folders/files/suggestions/operations, live-updating inbox, startup reconciliation, pause honored with reconcile on resume. |
-| **M2 — Suggest & file** (done) | `rules.toml` loader with validation, hot reload, and last-known-good fallback; rule evaluation with templates; unique destination planning without overwrites; approve/ignore/open/reveal; journaled moves with crash recovery and session undo; Rules view; tray tooltip count. |
-| **M3 — Learn & polish** (done) | Lazy BLAKE3 duplicate detection, trash via the OS recycle bin with undo, history view, manual destination picker, "Always do this" rule creation, autostart toggle, complete keymap. |
-| **M4 — Platform hardening** | macOS and Linux builds, Wayland fallback guidance, packaging, installers, README for end users. |
+## Development and license
 
-## Known limits (M3)
-
-- Watching is **non-recursive**: only direct children of a watched folder are tracked.
-- **Duplicate detection is lazy and size-gated.** A file is only hashed when another tracked or filed file shares its size, so renamed same-bytes copies are found but files with different sizes never match (impossible for identical bytes anyway, so only hash-cache timing differs). Zero-byte files are skipped as duplicate noise. Hashes are cached; a metadata change (size or modification time) clears the cache, but a silent same-size, same-mtime content rewrite can keep a stale hash. Very large same-size candidates are hashed sequentially on one background worker and do not block the UI. Duplicate chips are informational and never block filing, trashing, or ignoring.
-- **macOS cannot restore from the Trash.** Trashing works through the OS on all three platforms, but the `trash` crate only supports programmatic listing/restoring on Windows and freedesktop Linux. On macOS a trashed entry still appears in History with an Undo button, and clicking it returns a clear "restoring from the Recycle Bin is not supported on this platform" message; use Finder's **Put Back**. On Windows and freedesktop Linux, undo restores the newest trashed item with the same name from the same parent folder.
-- **"Always do this" rules are broad.** They match every file with that extension (or kind) to the chosen folder and take priority above all existing rules (highest + 10). They can be narrowed or removed in `rules.toml`. Learning fails with a notice when `rules.toml` is currently invalid or the chosen folder path contains template braces; the manual move itself still succeeds.
-- **History is capped at 100 entries** and has no search, filtering, or clear button. Startup recovery simplifies interrupted trash operations: if the source file is gone, the pending operation is marked done; if it is still present, the journal entry is discarded.
-- **Undo is not a backup.** Moves refuse when the destination file is missing or the original path is occupied. Undoing several moves that shared a newly created parent folder can leave that empty parent behind, as in M2. Trash undo restores a file from the recycle bin; if the user emptied the bin, undo reports that the item was not found.
-- **Launch at login registers the executable that is running.** A dev build registers the dev binary path; moving the app after enabling it requires toggling the switch off and back on so the OS entry points at the new location.
-- **Undo from `Ctrl+Z` is session-scoped**, but the History tab's Undo button works for any completed entry still in the journal, across restarts.
-- Hotkey changes need an app restart.
-- Existing files at add time are a silent baseline: edits to them are not queued, though they remain duplicate candidates. Deleting one and later creating a new file with that name counts as a new arrival. Replacing a baseline file by rename inside the grace period keeps it baseline.
-- A file that keeps growing forever (no temp extension) stays in the gate and never reaches the inbox.
-- Opening `rules.toml` with **Edit rules.toml** relies on the OS having a default program for `.toml`; if none is configured, use **Reveal** and open it manually.
-- On Wayland there is no generic global-hotkey API for apps; Drift runs tray-only there. Linux tray implementations (AppIndicator) expose only the menu, so use _Open Drift_.
-- A transparent, frameless overlay needs a compositor on Linux.
-- macOS and Linux runtime behavior has not been smoke-tested on real hardware yet; CI covers compile, lint, and headless tests on all three platforms once the repository is pushed. The real recycle-bin test is Windows-only and ignored in CI.
-
-## License
+Build instructions, architecture, IPC contract, testing, packaging, CI, and release steps are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). Release highlights are in [CHANGELOG.md](CHANGELOG.md).
 
 [MIT](LICENSE)

@@ -286,6 +286,37 @@ button {
   overflow: hidden;
 }
 
+/* Persistent recovery advice when the global hotkey is unavailable (e.g. Wayland). */
+.platform-hint {
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 10px 14px 0;
+  padding: 8px 11px;
+  border: 1px solid rgba(251, 191, 36, 0.22);
+  border-radius: 11px;
+  color: #fde68a;
+  background: rgba(251, 191, 36, 0.07);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.platform-hint svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  margin-top: 1px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 .notice {
   display: flex;
   flex: none;
