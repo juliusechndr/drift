@@ -2,9 +2,9 @@ use std::path::Path;
 
 use tracing_subscriber::EnvFilter;
 
-/// Default filter: our crates at debug, everything else (Tauri, wry, plugins) at info.
+/// Default filter: Drift's crates at debug, native desktop dependencies at info.
 /// Override with `RUST_LOG`.
-const DEFAULT_FILTER: &str = "info,drift_desktop_lib=debug,drift_core=debug,drift_store=debug,drift_platform=debug,drift_service=debug";
+const DEFAULT_FILTER: &str = "info,drift_desktop=debug,drift_core=debug,drift_store=debug,drift_platform=debug,drift_service=debug";
 
 /// Initializes daily rolling log files named `drift.YYYY-MM-DD.log`, keeping a week.
 ///

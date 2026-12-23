@@ -12,4 +12,4 @@ Platform-independent domain types and rules for Drift:
   destination validation, and human-readable rule summaries.
 - `STARTER_RULES_TOML`, the commented starter file written on first run.
 
-No Tauri, SQLite, or OS APIs belong in this crate.
+No desktop UI framework, SQLite, or OS APIs belong in this crate.

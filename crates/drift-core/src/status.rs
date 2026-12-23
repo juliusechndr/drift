@@ -1,12 +1,12 @@
 use serde::{Deserialize, Serialize};
 
-/// Snapshot of what the palette needs to render, sent on startup and whenever it changes.
+/// Snapshot of what the desktop UI needs to render, sent on startup and whenever it changes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppStatus {
     /// True when the user paused watching.
     pub paused: bool,
-    /// Shortcut currently bound to toggle the palette (Tauri accelerator syntax).
+    /// Shortcut currently bound to toggle the window.
     pub hotkey: String,
     /// The same shortcut formatted for people, e.g. `Ctrl+Shift+Space`.
     pub hotkey_label: String,
@@ -14,11 +14,11 @@ pub struct AppStatus {
     pub hotkey_registered: bool,
     /// Number of folders currently watched.
     pub watched_folder_count: usize,
-    /// Number of files waiting for a decision in the palette.
+    /// Number of files waiting for a decision in the inbox.
     pub inbox_count: usize,
     /// True when the OS is configured to start Drift at login.
     pub autostart_enabled: bool,
-    /// Recovery advice shown in the palette when the global hotkey is unavailable,
+    /// Recovery advice shown when the global hotkey is unavailable,
     /// including Wayland guidance (`drift-desktop --toggle`).
     #[serde(default)]
     pub hotkey_hint: Option<String>,
@@ -29,7 +29,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn serializes_with_camel_case_keys_for_the_frontend() {
+    fn serializes_with_camel_case_keys_for_the_desktop_ui() {
         let status = AppStatus {
             paused: true,
             hotkey: "Ctrl+Alt+D".to_owned(),

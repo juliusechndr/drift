@@ -4,7 +4,7 @@
 //! rule set, and all timing state; a tiny worker thread hashes files with BLAKE3 only
 //! when duplicate detection needs it. The desktop app talks to the engine through
 //! [`Library`], a small handle that sends commands and waits for replies, and receives
-//! [`Change`] notifications through a callback so it can update the tray and palette.
+//! [`Change`] notifications through a callback so the desktop app can update its UI.
 
 mod engine;
 

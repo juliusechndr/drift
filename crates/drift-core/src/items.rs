@@ -7,7 +7,7 @@ use crate::files::FileKind;
 #[serde(rename_all = "camelCase")]
 pub struct WatchedFolder {
     pub id: i64,
-    /// Last path component, used as the short label in the palette.
+    /// Last path component, used as the short label in the desktop UI.
     pub name: String,
     /// Canonical absolute path on disk.
     pub path: String,

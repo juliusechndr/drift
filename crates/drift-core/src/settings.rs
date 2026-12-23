@@ -1,21 +1,38 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Shortcut that toggles the palette when the user has not chosen another one.
+/// Shortcut that toggles the window when the user has not chosen another one.
 ///
-/// Written in Tauri accelerator syntax so it can be handed to the global shortcut
-/// plugin unchanged.
+/// Uses the accelerator syntax accepted by `global-hotkey`, preserving existing settings.
 pub const DEFAULT_HOTKEY: &str = "CommandOrControl+Shift+Space";
+
+fn default_true() -> bool {
+    true
+}
+
+/// Explicit interface theme. Absence in `settings.json` means "follow the OS".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    Light,
+    Dark,
+}
 
 /// User-editable preferences, persisted as `settings.json` in the config directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
-    /// Global shortcut that toggles the palette, in Tauri accelerator syntax.
+    /// Global shortcut that toggles the window.
     pub hotkey: String,
     /// Whether the user paused watching. While paused, new files are neither
     /// analyzed nor suggested.
     pub paused: bool,
+    /// Explicit Light/Dark choice; `None` follows the OS appearance.
+    #[serde(default)]
+    pub theme: Option<ThemeMode>,
+    /// Use the operating system's accent color instead of the Drift accent.
+    #[serde(default = "default_true")]
+    pub system_accent: bool,
 }
 
 impl Default for Settings {
@@ -23,6 +40,8 @@ impl Default for Settings {
         Self {
             hotkey: DEFAULT_HOTKEY.to_owned(),
             paused: false,
+            theme: None,
+            system_accent: true,
         }
     }
 }
@@ -92,6 +111,8 @@ mod tests {
         let settings = Settings::default();
         assert_eq!(settings.hotkey, DEFAULT_HOTKEY);
         assert!(!settings.paused);
+        assert_eq!(settings.theme, None, "theme follows the OS until toggled");
+        assert!(settings.system_accent, "system accent is on by default");
     }
 
     #[test]

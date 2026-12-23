@@ -3,8 +3,8 @@
 Headless orchestration for Drift: a single `drift-engine` thread owns the SQLite store,
 one `notify` watcher (watched folders plus the rules directory), the active rule set, and
 every timing check. A second `drift-hash` worker computes lazy BLAKE3 digests off the
-engine thread and posts results back to the engine as messages. The desktop app is a thin
-Tauri shell over `Library`.
+engine thread and posts results back to the engine as messages. The native egui desktop app
+uses `Library` as its service boundary.
 
 ## Watch pipeline
 

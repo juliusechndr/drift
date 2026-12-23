@@ -1,6 +1,6 @@
 //! Platform-independent domain types for Drift.
 //!
-//! This crate must stay free of Tauri, SQLite, and OS-specific APIs so the rules,
+//! This crate stays free of desktop UI, SQLite, and OS-specific APIs so the rules,
 //! suggestions, and settings can be unit-tested on every platform.
 
 pub mod files;
@@ -18,5 +18,5 @@ pub use rules::{
     RuleInput, RuleMatch, RuleSet, RuleSetError, RuleSummary, RulesState, STARTER_RULES_TOML,
     TemplateContext, parse_rules,
 };
-pub use settings::{DEFAULT_HOTKEY, Settings, SettingsError, format_hotkey};
+pub use settings::{DEFAULT_HOTKEY, Settings, SettingsError, ThemeMode, format_hotkey};
 pub use status::AppStatus;

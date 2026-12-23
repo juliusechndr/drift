@@ -2,5 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    drift_desktop_lib::run();
+    if let Err(error) = drift_desktop::run() {
+        eprintln!("drift: {error}");
+        std::process::exit(1);
+    }
 }

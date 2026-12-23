@@ -1,0 +1,71 @@
+[package]
+name = "drift-desktop"
+description = "Drift desktop app with a native egui interface."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "drift-desktop"
+path = "src/main.rs"
+
+[dependencies]
+drift-core.workspace = true
+drift-platform.workspace = true
+drift-service.workspace = true
+drift-store.workspace = true
+auto-launch = "0.6"
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+global-hotkey = "0.11"
+image = { version = "0.25", default-features = false, features = ["png"] }
+interprocess = "2.4"
+opener = { version = "0.9", features = ["reveal"] }
+rfd = "0.18"
+muda = "0.22"
+tray-icon = "0.28"
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+
+[package.metadata.packager]
+product-name = "Drift"
+identifier = "com.slipperydrunk.drift"
+description = "A calm inbox for the files that pile up on your desktop."
+before-packaging-command = "cargo build --release --package drift-desktop --locked"
+out-dir = "../../../target/release/bundle"
+binaries-dir = "../../../target/release"
+icons = [
+    "../../../apps/desktop/native/icons/icon.png",
+    "../../../apps/desktop/native/icons/icon.ico",
+    "../../../apps/desktop/native/icons/icon.icns",
+]
+
+[[package.metadata.packager.binaries]]
+path = "drift-desktop"
+main = true
+
+[package.metadata.packager.macos]
+background-app = true
+minimum-system-version = "10.15"
+info-plist-path = "../../../apps/desktop/native/Info.plist"
+
+[package.metadata.packager.deb]
+depends = [
+    "libgtk-3-0",
+    "libayatana-appindicator3-1",
+    "librsvg2-2",
+    "libxkbcommon0",
+    "libxkbcommon-x11-0",
+    "libwayland-client0",
+    "libx11-6",
+    "libxcursor1",
+    "libxrandr2",
+    "libxi6",
+    "libxinerama1",
+    "libxcb-render0",
+    "libxcb-shape0",
+    "libxcb-xfixes0",
+]

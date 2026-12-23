@@ -5,7 +5,7 @@ members = [
     "crates/drift-store",
     "crates/drift-platform",
     "crates/drift-service",
-    "apps/desktop/src-tauri",
+    "apps/desktop/native",
 ]
 
 [workspace.package]

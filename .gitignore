@@ -1,12 +1,13 @@
 # Rust
 /target/
 
-# Frontend
+# Local build leftovers
 /apps/desktop/node_modules/
 /apps/desktop/dist/
 
-# Tauri generated schemas
-/apps/desktop/src-tauri/gen/
+# Generated native build metadata
+/apps/desktop/native/gen/
+/apps/desktop/native/target/
 
 # OS / editor noise
 .DS_Store

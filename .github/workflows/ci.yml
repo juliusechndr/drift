@@ -29,21 +29,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Tauri on Linux needs WebKitGTK, GTK, and a tray library (AppIndicator) to
-      # compile the desktop crate, even though the tests themselves are headless.
+      # eframe and the native tray/dialog integrations require GTK, AppIndicator,
+      # and the X11/Wayland development headers.
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
-            libxdo-dev libssl-dev libgtk-3-dev patchelf
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
+            libayatana-appindicator3-dev librsvg2-dev libgtk-3-dev \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libxinerama-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -52,18 +48,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: .
-
-      - name: Install frontend dependencies
-        working-directory: apps/desktop
-        run: npm ci
-
-      # `tauri::generate_context!` embeds the frontend at compile time, so dist/ must
-      # exist before any cargo command touches the desktop crate.
-      - name: Type-check and build frontend
-        working-directory: apps/desktop
-        run: |
-          npm run check
-          npm run build
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -85,24 +69,21 @@ jobs:
         include:
           - label: linux-x64
             os: ubuntu-24.04
-            bundles: deb,appimage
             artifact: drift-linux-x64
             paths: |
-              target/release/bundle/deb/*.deb
-              target/release/bundle/appimage/*.AppImage
+              target/release/bundle/*.deb
+              target/release/bundle/*.AppImage
+              target/release/bundle/*.tar.gz
           - label: windows-x64
             os: windows-latest
-            bundles: nsis,msi
             artifact: drift-windows-x64
             paths: |
-              target/release/bundle/nsis/*.exe
-              target/release/bundle/msi/*.msi
+              target/release/bundle/*.exe
           - label: macos
             os: macos-latest
-            bundles: app,dmg
             artifact: drift-macos
             paths: |
-              target/release/bundle/dmg/*.dmg
+              target/release/bundle/*.dmg
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -113,14 +94,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
-            libxdo-dev libssl-dev libgtk-3-dev patchelf
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
+            libayatana-appindicator3-dev librsvg2-dev libgtk-3-dev patchelf libfuse2 \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libxinerama-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -129,15 +106,12 @@ jobs:
           workspaces: .
           key: bundle-${{ matrix.label }}
 
-      - name: Install frontend dependencies
-        working-directory: apps/desktop
-        run: npm ci
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked
 
-      # Unsigned/ad-hoc builds: configure signing secrets later and pass them as env
-      # (TAURI_SIGNING_PRIVATE_KEY, APPLE_CERTIFICATE, etc.) without changing this flow.
+      # Builds native installers/app bundles; signing can be configured later.
       - name: Build installers
-        working-directory: apps/desktop
-        run: npm run tauri build -- --bundles ${{ matrix.bundles }}
+        run: cargo packager --release --packages drift-desktop
 
       - name: Upload installers
         uses: actions/upload-artifact@v4
