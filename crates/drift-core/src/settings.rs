@@ -33,6 +33,9 @@ pub struct Settings {
     /// Use the operating system's accent color instead of the Drift accent.
     #[serde(default = "default_true")]
     pub system_accent: bool,
+    /// Show a notification when new files arrive in the inbox.
+    #[serde(default = "default_true")]
+    pub notifications: bool,
 }
 
 impl Default for Settings {
@@ -42,6 +45,7 @@ impl Default for Settings {
             paused: false,
             theme: None,
             system_accent: true,
+            notifications: true,
         }
     }
 }
@@ -113,6 +117,7 @@ mod tests {
         assert!(!settings.paused);
         assert_eq!(settings.theme, None, "theme follows the OS until toggled");
         assert!(settings.system_accent, "system accent is on by default");
+        assert!(settings.notifications, "notifications are on by default");
     }
 
     #[test]

@@ -144,6 +144,10 @@ The **Launch at login** control starts Drift quietly in the tray when you sign i
 
 Use **Pause** or **Resume** in the window, or the tray menu's **Pause watching / Resume watching** item. While paused, Drift ignores filesystem events and drops queued checks; new files are not lost. Resuming reconciles every folder, so files that arrived during the pause appear in the inbox. The tray tooltip shows `Drift — paused` or `Drift — paused · N to review`. Rules still reload while paused.
 
+### Notifications
+
+When new files arrive in the Inbox while Drift's window is hidden or in the background, Drift shows a system notification naming the file. Clicking it opens Drift. Notifications are coalesced (at most one every 30 seconds) and can be turned off in **Settings → Notifications**.
+
 ## Wayland and shortcut fallback
 
 On Wayland, compositors do not let regular apps register system-wide hotkeys. Drift starts in the tray when possible, and its window shows a clear note explaining how to open it:

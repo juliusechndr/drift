@@ -156,3 +156,22 @@ whole window orange from the wrong registry value.
 Verified on Windows: Settings accent hex now reads `#0078D7`; selected-tab pixel sampled
 (29,72,100) and the background corner cooled from the orange-era (59,57,54) to (44,51,54).
 Packaged installer: `target/release/bundle/drift-desktop_0.1.0_x64-setup.exe`.
+
+## Phase 8 — new-file notifications
+
+New inbox arrivals should announce themselves while Drift's window is hidden or unfocused.
+
+- [x] Native `notify-rust` module (`apps/desktop/native/src/notify.rs`): background thread,
+      one coalesced toast per batch, click activates Drift (`NativeEvent::Show`).
+- [x] Detection in the UI change-drain: seed seen inbox IDs silently, toast only for
+      genuinely new IDs, 30s minimum interval, never while the window is focused.
+- [x] Settings → Appearance “Notifications” On/Off row; persisted `notifications`
+      preference (default on).
+- [x] Single release build, drop a temp file into a watched folder while hidden (toast +
+      log), click activates, toggle off stays silent, cleanup, package once.
+
+Verified on Windows: dropping a file into a temp watched folder while hidden logged
+`notification shown` (unpackaged build included); toggling Notifications off persisted
+`"notifications": false` and a further file produced no toast; toggling back on persisted
+`true` and, after the 30s cooldown, fired again. Test folder row and temp files removed.
+Packaged installer: `target/release/bundle/drift-desktop_0.1.0_x64-setup.exe`.

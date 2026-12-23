@@ -226,6 +226,24 @@ impl Backend {
         Ok(())
     }
 
+    pub fn notifications(&self) -> bool {
+        self.settings().notifications
+    }
+
+    pub fn set_notifications(&mut self, enabled: bool) -> Result<(), String> {
+        let mut settings = self.settings();
+        if settings.notifications == enabled {
+            return Ok(());
+        }
+        let mut next = settings.clone();
+        next.notifications = enabled;
+        self.settings_store
+            .save(&next)
+            .map_err(|error| format!("Could not save settings: {error}"))?;
+        *settings = next;
+        Ok(())
+    }
+
     pub fn set_autostart(&mut self, enabled: bool) -> Result<(), String> {
         let result = if enabled {
             self.autolaunch.enable()

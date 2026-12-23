@@ -168,6 +168,9 @@ impl NativeRuntime {
                             repaint.request_repaint();
                         }
                     }
+                    // Wake the UI loop even while hidden so inbox changes are
+                    // drained (and notifications sent) without reopening Drift.
+                    repaint.request_repaint();
                     thread::sleep(Duration::from_millis(25));
                 }
             })

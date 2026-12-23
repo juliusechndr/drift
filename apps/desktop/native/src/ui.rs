@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -53,6 +54,9 @@ pub struct DriftApp {
     status: AppStatus,
     palette: Palette,
     accent_cache: Option<(Instant, Option<(u8, u8, u8)>)>,
+    seen_inbox_ids: HashSet<i64>,
+    last_notify_at: Option<Instant>,
+    pending_notify: Option<(usize, String)>,
     loaded: bool,
     view: View,
     selected: usize,
@@ -79,6 +83,9 @@ impl DriftApp {
             status: initial_status,
             palette: LIGHT_PALETTE,
             accent_cache: None,
+            seen_inbox_ids: HashSet::new(),
+            last_notify_at: None,
+            pending_notify: None,
             backend,
             changes,
             native,
@@ -126,11 +133,25 @@ impl DriftApp {
         self.native.set_status(&self.status);
         self.loaded = true;
         self.clamp_selection();
+        // Seed silently: files already in the inbox are not "new".
+        self.seen_inbox_ids = self.inbox.iter().map(|item| item.id).collect();
     }
 
     fn refresh_changed(&mut self, change: Change) {
         self.backend.accept_change(change.clone());
         if let Some(inbox) = change.inbox {
+            let fresh: Vec<&InboxItem> = inbox
+                .iter()
+                .filter(|item| !self.seen_inbox_ids.contains(&item.id))
+                .collect();
+            if !fresh.is_empty() {
+                let (count, first) = match &self.pending_notify {
+                    Some((count, first)) => (*count + fresh.len(), first.clone()),
+                    None => (fresh.len(), fresh[0].name.clone()),
+                };
+                self.pending_notify = Some((count, first));
+            }
+            self.seen_inbox_ids = inbox.iter().map(|item| item.id).collect();
             self.inbox = inbox;
             self.clamp_selection();
         }
@@ -146,6 +167,41 @@ impl DriftApp {
         self.status = self.backend.status();
         self.native.set_status(&self.status);
         self.loaded = true;
+    }
+
+    /// Sends a coalesced toast for genuinely new inbox files, but only while
+    /// the window is not focused and at most once every 30 seconds.
+    fn maybe_notify(&mut self, ctx: &egui::Context) {
+        if !self.backend.notifications() {
+            self.pending_notify = None;
+            return;
+        }
+        let Some((count, first_name)) = self.pending_notify.clone() else {
+            return;
+        };
+        if ctx.input(|input| input.viewport().focused) == Some(true) {
+            return;
+        }
+        if self
+            .last_notify_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+        {
+            return;
+        }
+        let (summary, body) = if count == 1 {
+            (
+                "New file arrived".to_owned(),
+                format!("New file: {first_name} — open Drift to review it."),
+            )
+        } else {
+            (
+                "New files arrived".to_owned(),
+                format!("{count} new files — open Drift to review them."),
+            )
+        };
+        crate::notify::notify_new_files(summary, body, self.native.sender.clone());
+        self.last_notify_at = Some(Instant::now());
+        self.pending_notify = None;
     }
 
     fn resolved_palette(&mut self, ctx: &egui::Context) -> Palette {
@@ -220,6 +276,7 @@ impl DriftApp {
 
     fn show(&mut self, ctx: &egui::Context) {
         self.refresh_all();
+        self.pending_notify = None;
         self.view = View::Inbox;
         self.notice = None;
         self.selected = 0;
@@ -1325,6 +1382,52 @@ impl DriftApp {
         ui.separator();
         ui.add_space(6.0);
 
+        // Notifications.
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Notifications").strong());
+                ui.label(
+                    RichText::new("Tell me when new files arrive in the Inbox.")
+                        .small()
+                        .color(self.palette.muted),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let enabled = self.backend.notifications();
+                let response = ui.button(if enabled { "On" } else { "Off" });
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::accesskit::Role::CheckBox,
+                        true,
+                        enabled,
+                        format!(
+                            "Notifications. {}.",
+                            if enabled {
+                                "Currently on"
+                            } else {
+                                "Currently off"
+                            }
+                        ),
+                    )
+                });
+                if response
+                    .on_hover_text(if enabled {
+                        "Stay silent when new files arrive"
+                    } else {
+                        "Notify me when new files arrive"
+                    })
+                    .clicked()
+                {
+                    if let Err(error) = self.backend.set_notifications(!enabled) {
+                        self.set_error(error);
+                    }
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+
         // Startup.
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -1547,6 +1650,8 @@ impl eframe::App for DriftApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+
+        self.maybe_notify(ctx);
 
         // The window stays open when another app gains focus; it hides only
         // via Esc, Close, the tray, or the global hotkey.

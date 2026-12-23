@@ -3,6 +3,7 @@
 mod accent;
 mod backend;
 mod logging;
+mod notify;
 mod tray;
 mod ui;
 

@@ -188,6 +188,12 @@ tray supports click events; Linux AppIndicator menus remain available. Autostart
 current executable through the native OS login mechanism. On macOS the package is marked
 as a background app (`LSUIElement`) to keep it out of the Dock.
 
+New-file notifications (`src/notify.rs`, via `notify-rust`) fire from the UI change-drain
+when genuinely new inbox IDs appear while the window is unfocused: coalesced to one toast,
+at most every 30 seconds, gated by the persisted `notifications` setting (default on).
+Clicking the toast sends the existing show-window event. The native event pump requests
+repaints continuously so changes are drained even while the window is hidden.
+
 | Area | Windows | macOS | Linux |
 | ---- | ------- | ----- | ----- |
 | Tray click toggles | yes | yes | menu only (AppIndicator) |
