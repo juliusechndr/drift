@@ -47,7 +47,7 @@ chmod +x Drift_*_amd64.AppImage
 
 - **GNOME tray icon:** GNOME needs the AppIndicator extension (`gnome-shell-extension-appindicator`, often preinstalled on Ubuntu). Install/enable it and log out and back in if the tray icon does not appear. Other desktops (KDE, Xfce, Cinnamon, MATE) support tray icons natively with AppIndicator.
 - **Wayland:** there is no global hotkey. See [Wayland and shortcut fallback](#wayland-and-shortcut-fallback); bind a desktop shortcut to `drift-desktop --toggle`.
-- Drift's native window uses a solid light theme and stays above other windows while open.
+- Drift's native window follows your desktop light/dark appearance and accent (or an explicit Light/Dark override in **Settings**) and stays open like a normal window.
 
 ### From source
 
@@ -146,7 +146,15 @@ Use **Pause** or **Resume** in the window, or the tray menu's **Pause watching /
 
 ### Notifications
 
-When new files arrive in the Inbox while Drift's window is hidden or in the background, Drift shows a system notification naming the file. Clicking it opens Drift. Notifications are coalesced (at most one every 30 seconds) and can be turned off in **Settings → Notifications**.
+When new files arrive in the Inbox while Drift's window is hidden or not focused, Drift shows a desktop notification after a short debounce:
+
+- **One file:** the toast names the file, its watched folder and size, and the suggested destination or “No matching rule”. Clicking the body opens Drift with that file selected.
+- **Actions:** **File** (when a rule matches), **Choose**, **Ignore**, and **Trash** work directly from the notification. On macOS and Linux servers that show more actions, **Open** is included too (and **Reveal** when no File suggestion applies). Clicking **File** or **Trash** performs the action without opening the window and follows up with a confirmation notification that has **Undo**. **Choose** opens Drift on that file and starts the folder picker.
+- **Bursts:** up to three new files get individual notifications. Four or more arriving together become one “N new files arrived” notification with **Review in Drift**.
+
+Notifications can be turned off in **Settings → Notifications**. The same screen has **Send test notification** and **Open notification settings**; the test button is useful for checking that your desktop allows alerts. Windows 11's global Notifications switch (and Do Not Disturb) can silence every app; Drift cannot override that. If the system allows notifications, Drift registers itself as **Drift** (development builds use **Drift Dev**) so alerts and buttons are attributed to Drift rather than PowerShell.
+
+On Windows, notifications stay actionable in Action Center and work even after Drift has been restarted. Windows shows four action buttons inline to keep labels readable; Open, Reveal, and undo/history remain available after **Review**. macOS presents actions under the notification's Options menu, and some Linux notification servers hide action buttons until the notification is expanded.
 
 ## Wayland and shortcut fallback
 
@@ -237,7 +245,10 @@ Stored in the config folder (`%APPDATA%\Drift\settings.json` on Windows):
 ```json
 {
   "hotkey": "CommandOrControl+Shift+Space",
-  "paused": false
+  "paused": false,
+  "theme": null,
+  "systemAccent": true,
+  "notifications": true
 }
 ```
 
@@ -245,8 +256,11 @@ Stored in the config folder (`%APPDATA%\Drift\settings.json` on Windows):
 | ----- | ------- |
 | `hotkey` | Global shortcut: modifiers (`CommandOrControl`, `Ctrl`, `Alt`, `Shift`, `Super`) joined with `+` to a key name (`Space`, `D`, …), no spaces. **Restart Drift after changing it.** |
 | `paused` | Set by the tray menu, preserved across restarts. |
+| `theme` | `null` follows the OS light/dark appearance live; `"light"` or `"dark"` pins an explicit mode. |
+| `systemAccent` | `true` follows the desktop accent colour; `false` uses Drift's own accent. Either way Drift derives contrast-safe text and control colours for the active mode. |
+| `notifications` | Show desktop notifications for new arrivals while the window is hidden or unfocused. |
 
-Invalid, blank, or unusable hotkeys fall back to the default. A file that is not valid JSON is renamed to `settings.json.invalid` and defaults are used. Launch-at-login is stored by the OS, not in this file.
+These preferences are also available in **Settings**. Invalid, blank, or unusable hotkeys fall back to the default. A file that is not valid JSON is renamed to `settings.json.invalid` and defaults are used. Launch-at-login is stored by the OS, not in this file.
 
 ## Where data lives
 
@@ -286,6 +300,7 @@ Logs are daily files named `drift.YYYY-MM-DD.log` in `<data>/logs`; the newest s
 - **“Always” rules are broad**: every file with that extension or kind goes to the chosen folder and the rule outranks existing rules until edited in `rules.toml`.
 - Watching is non-recursive and only new arrivals are queued; files already present when a folder is added stay a silent baseline (but are used for duplicate detection). Editing a baseline file does not queue it. A file that grows forever without a temporary extension stays out of the inbox.
 - Undo refuses rather than overwrite when the original name is occupied or files are missing; undoing several moves that shared a newly created folder can leave that empty folder behind.
+- Desktop notifications depend on the OS allowing alerts. Windows 11's global Notifications toggle and Do Not Disturb can silence every app; Drift shows guidance and a settings shortcut in **Settings → Notifications** but cannot override them. Windows toast buttons are limited to four inline actions; macOS and some Linux notification servers present actions differently.
 - The desktop UI is native Rust/egui, with no browser-based frontend or JavaScript runtime.
 - On Linux, global hotkeys are X11-only (XWayland sessions may vary); GNOME needs the AppIndicator extension for a tray icon.
 - macOS and Linux builds are compiled, linted, tested headlessly, and bundled in CI; real-hardware tray/hotkey/UI smoke tests are still Windows-first. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).

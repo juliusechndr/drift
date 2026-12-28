@@ -139,6 +139,7 @@ mod tests {
         let settings = Settings {
             hotkey: "Ctrl+Alt+D".to_owned(),
             paused: true,
+            ..Settings::default()
         };
 
         store.save(&settings).unwrap();

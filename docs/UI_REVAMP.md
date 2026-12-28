@@ -175,3 +175,87 @@ Verified on Windows: dropping a file into a temp watched folder while hidden log
 `"notifications": false` and a further file produced no toast; toggling back on persisted
 `true` and, after the 30s cooldown, fired again. Test folder row and temp files removed.
 Packaged installer: `target/release/bundle/drift-desktop_0.1.0_x64-setup.exe`.
+
+## Phase 9 — reliable actionable notifications and legible UI
+
+Status: complete
+
+The Phase 8 toast was unreliable on Windows (PowerShell fallback identity, no activation
+registration, focus/cooldown suppression) and the Phase 5–7 accent tinting made text hard to
+read with real desktop accents.
+
+- [x] **Notification delivery**
+  - [x] Register a per-user Windows AppUserModelID (Start Menu shortcut + `AppUserModelId`
+        metadata) and a `drift://` / `drift-dev://` protocol handler on startup; debug builds
+        use a separate identity (`com.slipperydrunk.drift.dev`, “Drift Dev”).
+  - [x] Show Windows toasts under Drift's AUMID with protocol activation through a native
+        `windows` crate implementation (`notify/windows.rs`), replacing the PowerShell fallback.
+  - [x] Extend the single-instance socket to carry `show` / `action <kind>:<id>` so clicks work
+        from Action Center after timeout and after Drift is relaunched. A cold launch opened by
+        a protocol URI handles the action hidden or visible as appropriate.
+  - [x] Replace the viewport-focus heuristic and 30-second cooldown with tracked visibility and
+        a debounced (700 ms) queue. Files seen while the window is visibly focused are marked
+        seen without queuing stale toasts; hidden windows always count as away.
+  - [x] Settings probes authoritative Windows policy blocks instead of the legacy
+        `ToastEnabled` registry value (Windows 11 left that value at `0` while notifications
+        were actually enabled). Settings always offers **Send test notification** and
+        **Open notification settings**; Drift never changes OS notification settings.
+- [x] **Actionable notifications**
+  - [x] Single-file toasts show filename, watched folder, size, and suggestion/rule (plus
+        duplicate information); clicking the body/review opens Drift with that item selected.
+  - [x] Buttons mirror Inbox decisions. Windows shows the four core actions inline —
+        **File** (when suggested), **Choose**, **Ignore**, **Trash** — so labels stay on one
+        line. Five-button labels were tested and wrapped mid-word, so Windows caps at four;
+        macOS/Linux toasts carry up to five (including **Open** / **Reveal**).
+  - [x] File and Trash run without opening the window and send a confirmation toast with
+        **Undo**; Undo restores and confirms. Stale/already-handled ids fail safely with an
+        error toast and UI refresh.
+  - [x] **Choose** opens Drift on that item and starts the native folder picker; Ignore,
+        Open and Reveal call the same backend actions as the Inbox.
+  - [x] Batches of 1–3 files produce individual toasts; larger batches produce one
+        “N new files arrived” summary toast with **Review in Drift**.
+- [x] **Legible UI while keeping desktop-following theme and accent**
+  - [x] Preserved the `theme` (System/Light/Dark), `systemAccent` and `notifications` settings,
+        their JSON keys, live OS following, and existing user values. No migration or reset.
+  - [x] Moved palette derivation into `theme.rs`: neutral surfaces for either mode, accent
+        kept on primary/active controls, separate contrast-safe `accent_text`, `accent_edge`,
+        `accent_fill/hover/pressed` and `on_accent` tokens, and fixed semantic pairs. Text is
+        ≥ 4.5:1 and control/focus edges ≥ 3:1 across representative accents (brand, Windows
+        blue, yellow, magenta, green, red, gray, near-white, near-black).
+  - [x] Bundled OFL Inter (Regular/Medium/SemiBold) and JetBrains Mono Medium fonts; raised
+        body copy to 15px, metadata to 12.5–13.5px, and headings to 23px, with clearer spacing,
+        card borders, selected-row bar, buttons, status badges, keycap footer hints and solid
+        ink-coloured scroll bars.
+  - [x] Reworked the header/nav (brand row + roomy tab row with count-bearing Inbox/Folders
+        tabs, selected tab accent-filled), every view's headings/cards/empty state, segmented
+        Appearance controls, real switch controls (mouse + keyboard activation), and Settings
+        scrolling inside its panel. Wide/maximized windows centre the working column at 1180px.
+  - [x] Pinned the footer with exact content/footer rectangles so the minimum 700×520 window
+        keeps the full footer visible even when the Inbox list overflows; scrolling lists no
+        longer expand their parent frame.
+
+- [x] **Verification and docs**
+  - [x] Fixed stale `Settings` test literals in `drift-core` and `drift-platform`.
+  - [x] `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`,
+        and `cargo test --workspace --locked` pass.
+  - [x] Added palette/contrast tests, toast-plan/burst/limit tests, Windows toast XML/escaping
+        tests, URI/key/instance-command tests and launch argument tests (23 desktop unit
+        tests, plus the existing workspace suites).
+  - [x] Windows 11 manual verification: notified hidden window via debug build, saw the real
+        “Drift Dev” toast with Drift icon, filename, metadata, suggestion and four inline
+        buttons; clicked the real **File** button and verified protocol activation moved the
+        file and produced the “Filed … / Undo” confirmation; verified direct protocol actions
+        for Review, Choose (native folder picker appeared and cancelled cleanly), Ignore,
+        Trash, Undo (move and Trash), stale-id error toast, hidden-batch summary (“4 new files
+        arrived”), and cold-launch protocol action with no running instance. Verified release
+        build registration: `com.slipperydrunk.drift` shortcut, AppUserModelId metadata and
+        `drift://` command all point at `target/release/drift-desktop.exe`.
+  - [x] UI manual verification: Light/Dark/System in separate launches, System accent
+        #0078D7 and Drift brand accent, Settings guidance row, default 916×699 and minimum
+        716×559 outer windows, scrolling Settings, multiple Inbox rows and empty state.
+  - [x] Restored the original user database/settings, removed test files and debug
+        “Drift Dev” registration, and restored Windows Notifications to its original Off
+        state after toast testing. Note: enabling Windows notifications is required for
+        toasts; Drift now guides users there safely without reading stale toggle values.
+  - [x] Updated README, docs/DEVELOPMENT.md notification/theme architecture notes, and this
+        document.

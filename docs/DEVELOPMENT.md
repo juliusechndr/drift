@@ -69,7 +69,7 @@ or JavaScript build step.
 | `crates/drift-platform` | OS helpers: per-user directories, atomic settings/text writes, file probing (`infer`), streaming BLAKE3 hashing, recycle-bin move/restore (`trash`), unique-name planning, no-replace moves with cross-volume copy fallback, empty-directory helpers. |
 | `crates/drift-store` | SQLite via bundled `rusqlite` (WAL, foreign keys, `user_version` migrations to v3, refuses newer schemas). Tables: `watched_folders`, `files` (baseline/pending with tokens and lazy `content_hash`), `suggestions`, `operations` (journal kinds `move`/`trash`, states `pending`/`done`/`undone`/`failed`), `filed_files` (filed-copy index for duplicates). |
 | `crates/drift-service` | The `drift-engine` thread plus one `drift-hash` worker: store, `notify` watcher (watched folders + rules directory), rules loading, stability gate, suggestions, duplicates, approve/manual-file/ignore/trash, generic undo, rule learning, history, crash recovery, reconciliation. Exposes `Library`. See [its README](../crates/drift-service/README.md). |
-| `apps/desktop/native` | Native Rust/egui desktop app: UI, tray, global hotkey, native folder picker, autostart, logging, and service adapter. |
+| `apps/desktop/native` | Native Rust/egui desktop app: UI, theme/font tokens, tray, global hotkey, native folder picker, autostart, logging, and service adapter. Key modules: `ui.rs` (views and interaction), `theme.rs` (contrast-derived palettes and bundled fonts), `events.rs` (notification actions, protocol URIs, single-instance commands), `notify.rs` plus `notify/windows.rs` and `notify/other.rs`. |
 | `apps/desktop/native/Info.plist` | macOS-only keys merged into the app bundle (`LSUIElement` for a tray-only accessory app). |
 | `apps/desktop/native/Cargo.toml` | Native UI dependencies and cargo-packager bundle metadata. |
 | `.github/workflows/ci.yml` | Three-OS tests, installer builds on main/tags/manual runs, tag-triggered GitHub Release. |
@@ -188,11 +188,50 @@ tray supports click events; Linux AppIndicator menus remain available. Autostart
 current executable through the native OS login mechanism. On macOS the package is marked
 as a background app (`LSUIElement`) to keep it out of the Dock.
 
-New-file notifications (`src/notify.rs`, via `notify-rust`) fire from the UI change-drain
-when genuinely new inbox IDs appear while the window is unfocused: coalesced to one toast,
-at most every 30 seconds, gated by the persisted `notifications` setting (default on).
-Clicking the toast sends the existing show-window event. The native event pump requests
-repaints continuously so changes are drained even while the window is hidden.
+New-file notifications fire from the UI change-drain when genuinely new inbox IDs appear
+while the window is hidden or not focused (`was_visible` is tracked so a hidden window is
+never suppressed by a stale focus flag). Arrivals are debounced for 700 ms, then one to
+three files get individual toasts; larger bursts become one summary toast with Review.
+Files that arrive while the window is visibly focused are marked seen without queuing stale
+notifications, and the persisted `notifications` setting gates everything (default on).
+
+`notify.rs` builds the platform-neutral `Toast` model:
+
+- **Windows (`notify/windows.rs`)** uses the `windows` crate directly. At startup
+  `notify::prepare()` registers a per-user Start Menu shortcut carrying the
+  AppUserModelID (`com.slipperydrunk.drift`, or `...drift.dev` for debug builds), the
+  matching `AppUserModelId` registry metadata, and a `drift://` (or `drift-dev://`) protocol
+  handler. Toasts use `ToastNotificationManager::CreateToastNotifierWithId` and
+  `activationType="protocol"` buttons/body launch, so clicks never depend on a waiting
+  thread and keep working from Action Center or after relaunch. Windows renders four inline
+  buttons (File, Choose, Ignore, Trash when suggested) to avoid wrapping; Open/Reveal and
+  history stay reachable through Review.
+- **macOS/Linux (`notify/other.rs`)** uses `notify-rust` actions and sends the same
+  `NotifyAction` keys back through the event channel. Action presentation depends on the
+  platform/notification server.
+
+Protocol URIs (`drift://review/0`, `drift://file/42`, `drift://undo/7`, …) and single-instance
+socket commands are parsed and validated in `events.rs`. The socket accepts `show` or
+`action <kind>:<id>`; the existing instance applies the action on the UI thread. Starting the
+binary with a protocol URI when no instance is running applies the action after startup
+(hidden for File/Trash/Ignore/Open/Reveal/Undo, visible for Review/Choose). `Choose` opens
+Drift on the selected item and launches the folder picker.
+
+Action handling lives in `DriftApp::handle_notify_action` in `ui.rs`. File and Trash run
+without opening the window and send a follow-up toast with an Undo button; Undo restores and
+confirms; stale or already-handled item ids fail safely with an error toast and refresh.
+Notifications Settings probes policy-level blocks (not the stale legacy `ToastEnabled`
+value, which Windows 11 can leave at `0` while notifications are enabled), never changes OS
+settings, and always offers `Send test notification` and `Open notification settings`.
+
+The visual theme lives in `theme.rs`. Desktop light/dark appearance and the resolved desktop
+accent are inputs; `theme::palette` derives neutral surfaces plus contrast-safe accent text,
+edges, fills, hover states, and on-accent foregrounds. Bundled Inter (regular/medium/
+semibold) and JetBrains Mono Medium fonts are installed once in `DriftApp::new`. Tokens and
+all text/control pairs are covered by unit tests across representative accents, and
+`apply_theme` also replaces egui's translucent floating scroll bars with visible solid bars.
+The native event pump requests repaints continuously so changes are drained even while the
+window is hidden.
 
 | Area | Windows | macOS | Linux |
 | ---- | ------- | ----- | ----- |

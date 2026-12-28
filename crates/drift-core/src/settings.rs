@@ -125,6 +125,7 @@ mod tests {
         let mut settings = Settings {
             hotkey: "  Ctrl+Alt+D  ".to_owned(),
             paused: true,
+            ..Settings::default()
         };
         settings.validate().unwrap();
         assert_eq!(settings.hotkey, "Ctrl+Alt+D");
@@ -135,6 +136,7 @@ mod tests {
         let mut settings = Settings {
             hotkey: "   ".to_owned(),
             paused: false,
+            ..Settings::default()
         };
         assert_eq!(settings.validate(), Err(SettingsError::EmptyHotkey));
     }
@@ -144,6 +146,7 @@ mod tests {
         let mut settings = Settings {
             hotkey: "Ctrl + Space".to_owned(),
             paused: false,
+            ..Settings::default()
         };
         assert_eq!(settings.validate(), Err(SettingsError::HotkeyHasWhitespace));
     }

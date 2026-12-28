@@ -8,11 +8,17 @@ use drift_core::{
 };
 use drift_service::Change;
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontId, Key, Layout, RichText, Stroke, Vec2,
+    self, Align, Color32, CornerRadius, Key, Layout, Margin, Response, RichText, Sense, Stroke,
+    Vec2,
 };
 
 use crate::backend::Backend;
-use crate::tray::{NativeEvent, NativeRuntime};
+use crate::events::{AppEvent, NotifyAction, NotifyActionKind};
+use crate::notify::{self, NotificationStatus, Toast};
+use crate::theme::{self, Palette};
+use crate::tray::NativeRuntime;
+
+type AccentRgb = (u8, u8, u8);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum View {
@@ -53,10 +59,14 @@ pub struct DriftApp {
     history: Vec<HistoryEntry>,
     status: AppStatus,
     palette: Palette,
-    accent_cache: Option<(Instant, Option<(u8, u8, u8)>)>,
+    accent_cache: Option<(Instant, Option<AccentRgb>)>,
     seen_inbox_ids: HashSet<i64>,
-    last_notify_at: Option<Instant>,
-    pending_notify: Option<(usize, String)>,
+    pending_toast_ids: Vec<i64>,
+    toast_batch_ready_at: Option<Instant>,
+    pending_actions: Vec<NotifyAction>,
+    pending_choose_item: Option<i64>,
+    notification_status: NotificationStatus,
+    notification_status_checked_at: Option<Instant>,
     loaded: bool,
     view: View,
     selected: usize,
@@ -74,18 +84,24 @@ impl DriftApp {
         mut native: NativeRuntime,
         ctx: egui::Context,
         show_at_start: bool,
+        initial_action: Option<NotifyAction>,
     ) -> Self {
+        theme::install_fonts(&ctx);
         native.start_event_pump(ctx.clone());
         let initial_status = backend.status();
         native.set_paused(initial_status.paused);
         native.set_status(&initial_status);
         let mut app = Self {
             status: initial_status,
-            palette: LIGHT_PALETTE,
+            palette: theme::palette(false, None),
             accent_cache: None,
             seen_inbox_ids: HashSet::new(),
-            last_notify_at: None,
-            pending_notify: None,
+            pending_toast_ids: Vec::new(),
+            toast_batch_ready_at: None,
+            pending_actions: initial_action.into_iter().collect(),
+            pending_choose_item: None,
+            notification_status: notify::system_status(),
+            notification_status_checked_at: Some(Instant::now()),
             backend,
             changes,
             native,
@@ -107,6 +123,15 @@ impl DriftApp {
             quit_requested: false,
         };
         app.refresh_all();
+        if !show_at_start
+            && app
+                .pending_actions
+                .iter()
+                .any(|action| action.opens_window())
+        {
+            app.was_visible = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
         if show_at_start {
             // Request focus only now that startup refresh has finished.
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -137,19 +162,16 @@ impl DriftApp {
         self.seen_inbox_ids = self.inbox.iter().map(|item| item.id).collect();
     }
 
-    fn refresh_changed(&mut self, change: Change) {
+    fn refresh_changed(&mut self, change: Change, ctx: &egui::Context) {
         self.backend.accept_change(change.clone());
         if let Some(inbox) = change.inbox {
-            let fresh: Vec<&InboxItem> = inbox
+            let fresh: Vec<i64> = inbox
                 .iter()
                 .filter(|item| !self.seen_inbox_ids.contains(&item.id))
+                .map(|item| item.id)
                 .collect();
             if !fresh.is_empty() {
-                let (count, first) = match &self.pending_notify {
-                    Some((count, first)) => (*count + fresh.len(), first.clone()),
-                    None => (fresh.len(), fresh[0].name.clone()),
-                };
-                self.pending_notify = Some((count, first));
+                self.queue_arrivals(ctx, &fresh);
             }
             self.seen_inbox_ids = inbox.iter().map(|item| item.id).collect();
             self.inbox = inbox;
@@ -169,54 +191,88 @@ impl DriftApp {
         self.loaded = true;
     }
 
-    /// Sends a coalesced toast for genuinely new inbox files, but only while
-    /// the window is not focused and at most once every 30 seconds.
+    /// True when the user is not looking at Drift right now. A hidden window
+    /// always counts as away, even if egui still reports a stale focus flag.
+    fn should_alert(&self, ctx: &egui::Context) -> bool {
+        if !self.was_visible {
+            return true;
+        }
+        let (focused, minimized) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (
+                viewport.focused == Some(true),
+                viewport.minimized == Some(true),
+            )
+        });
+        !focused || minimized
+    }
+
+    /// Queues genuinely new arrivals for one debounced notification batch.
+    /// Arrivals while the window is visibly focused are already on screen, so
+    /// they are not turned into stale toasts later.
+    fn queue_arrivals(&mut self, ctx: &egui::Context, fresh: &[i64]) {
+        if !self.backend.notifications() || !self.should_alert(ctx) {
+            return;
+        }
+        for id in fresh {
+            if !self.pending_toast_ids.contains(id) {
+                self.pending_toast_ids.push(*id);
+            }
+        }
+        if !self.pending_toast_ids.is_empty() && self.toast_batch_ready_at.is_none() {
+            self.toast_batch_ready_at = Some(Instant::now() + Duration::from_millis(700));
+        }
+    }
+
+    fn clear_queued_toasts(&mut self) {
+        self.pending_toast_ids.clear();
+        self.toast_batch_ready_at = None;
+    }
+
+    fn send_toast(&self, toast: Toast) {
+        if self.backend.notifications() {
+            notify::show(toast, self.native.sender.clone());
+        }
+    }
+
+    /// Flushes the debounced batch once the user is away and the collection
+    /// window has passed. Nothing is dropped except batches the user came back
+    /// to review in the window.
     fn maybe_notify(&mut self, ctx: &egui::Context) {
         if !self.backend.notifications() {
-            self.pending_notify = None;
+            self.clear_queued_toasts();
             return;
         }
-        let Some((count, first_name)) = self.pending_notify.clone() else {
+        if self.was_visible && !self.should_alert(ctx) {
+            self.clear_queued_toasts();
+            return;
+        }
+        let Some(ready_at) = self.toast_batch_ready_at else {
             return;
         };
-        if ctx.input(|input| input.viewport().focused) == Some(true) {
+        if Instant::now() < ready_at {
             return;
         }
-        if self
-            .last_notify_at
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
-        {
-            return;
+        let ids = std::mem::take(&mut self.pending_toast_ids);
+        self.toast_batch_ready_at = None;
+        let items: Vec<InboxItem> = self
+            .inbox
+            .iter()
+            .filter(|item| ids.contains(&item.id))
+            .cloned()
+            .collect();
+        for toast in notify::build_arrival_toasts(&items) {
+            self.send_toast(toast);
         }
-        let (summary, body) = if count == 1 {
-            (
-                "New file arrived".to_owned(),
-                format!("New file: {first_name} — open Drift to review it."),
-            )
-        } else {
-            (
-                "New files arrived".to_owned(),
-                format!("{count} new files — open Drift to review them."),
-            )
-        };
-        crate::notify::notify_new_files(summary, body, self.native.sender.clone());
-        self.last_notify_at = Some(Instant::now());
-        self.pending_notify = None;
     }
 
     fn resolved_palette(&mut self, ctx: &egui::Context) -> Palette {
-        let mut palette = match self.backend.theme() {
-            Some(ThemeMode::Dark) => DARK_PALETTE,
-            Some(ThemeMode::Light) => LIGHT_PALETTE,
-            None => {
-                if ctx.system_theme() == Some(egui::Theme::Dark) {
-                    DARK_PALETTE
-                } else {
-                    LIGHT_PALETTE
-                }
-            }
+        let dark = match self.backend.theme() {
+            Some(ThemeMode::Dark) => true,
+            Some(ThemeMode::Light) => false,
+            None => ctx.system_theme() == Some(egui::Theme::Dark),
         };
-        if self.backend.system_accent() {
+        let accent = if self.backend.system_accent() {
             let fresh = self
                 .accent_cache
                 .is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(1));
@@ -224,26 +280,13 @@ impl DriftApp {
                 let accent = crate::accent::system_accent();
                 self.accent_cache = Some((Instant::now(), accent));
             }
-            if let Some((_, Some((r, g, b)))) = self.accent_cache {
-                // Use the system accent exactly as reported; no luminance
-                // adjustment that would shift or invert its hue.
-                let accent = Color32::from_rgb(r, g, b);
-                palette.accent = accent;
-                // Tint the surfaces themselves so the accent reads as the
-                // window's color cast, not as a foreign control color.
-                let base_surface = palette.surface;
-                let (bg_tint, surface_tint, faint_tint, selected_tint) = if palette.dark {
-                    (0.18, 0.22, 0.30, 0.34)
-                } else {
-                    (0.10, 0.08, 0.18, 0.28)
-                };
-                palette.bg = mix_color(palette.bg, accent, bg_tint);
-                palette.surface = mix_color(base_surface, accent, surface_tint);
-                palette.faint = mix_color(base_surface, accent, faint_tint);
-                palette.selected = mix_color(base_surface, accent, selected_tint);
-            }
-        }
-        palette
+            self.accent_cache.and_then(|(_, accent)| accent)
+        } else {
+            None
+        };
+        // The raw desktop accent is only an input: `theme::palette` derives
+        // contrast-safe text, edges, fills and foregrounds for either mode.
+        theme::palette(dark, accent)
     }
 
     fn clamp_selection(&mut self) {
@@ -275,11 +318,30 @@ impl DriftApp {
     }
 
     fn show(&mut self, ctx: &egui::Context) {
+        self.show_item(ctx, None);
+    }
+
+    /// Shows Drift on the Inbox, optionally selecting one file by id.
+    fn show_item(&mut self, ctx: &egui::Context, item_id: Option<i64>) {
         self.refresh_all();
-        self.pending_notify = None;
+        self.clear_queued_toasts();
         self.view = View::Inbox;
         self.notice = None;
-        self.selected = 0;
+        self.selected = match item_id {
+            Some(id) => match self.inbox.iter().position(|item| item.id == id) {
+                Some(index) => index,
+                None => {
+                    self.notice = Some(Notice {
+                        tone: NoticeTone::Info,
+                        text: "That file is no longer waiting in the Inbox.".to_owned(),
+                        learn_from: None,
+                    });
+                    0
+                }
+            },
+            None => 0,
+        };
+        self.clamp_selection();
         self.was_visible = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -331,13 +393,20 @@ impl DriftApp {
     }
 
     fn choose_destination(&mut self) {
-        let Some(item) = self.selected_item() else {
+        if let Some(item) = self.selected_item() {
+            self.choose_destination_for(item.id);
+        }
+    }
+
+    fn choose_destination_for(&mut self, item_id: i64) {
+        if !self.inbox.iter().any(|item| item.id == item_id) {
+            self.set_error("That file is no longer waiting in the Inbox.".to_owned());
             return;
-        };
+        }
         let Some(destination) = self.pick_folder("Choose a destination folder") else {
             return;
         };
-        match self.backend.file_to_folder(item.id, &destination) {
+        match self.backend.file_to_folder(item_id, &destination) {
             Ok(filed) => {
                 self.undo.push(UndoEntry {
                     operation_id: filed.operation_id,
@@ -448,6 +517,158 @@ impl DriftApp {
         }
     }
 
+    /// Applies an action coming from a notification (Windows protocol URI or a
+    /// callback from another platform's notification backend).
+    fn handle_notify_action(&mut self, ctx: &egui::Context, action: NotifyAction) {
+        tracing::debug!(
+            kind = action.kind.as_str(),
+            id = action.id,
+            "notification action"
+        );
+        match action.kind {
+            NotifyActionKind::Review => {
+                if action.id > 0 {
+                    self.show_item(ctx, Some(action.id));
+                } else {
+                    self.show(ctx);
+                }
+            }
+            NotifyActionKind::Choose => {
+                self.show_item(ctx, Some(action.id));
+                if self.inbox.iter().any(|item| item.id == action.id) {
+                    self.pending_choose_item = Some(action.id);
+                }
+            }
+            NotifyActionKind::File => self.notify_file_item(action.id),
+            NotifyActionKind::Trash => self.notify_trash_item(action.id),
+            NotifyActionKind::Ignore => self.notify_ignore_item(action.id),
+            NotifyActionKind::Open => self.notify_open_item(action.id, false),
+            NotifyActionKind::Reveal => self.notify_open_item(action.id, true),
+            NotifyActionKind::Undo => self.notify_undo(action.id),
+        }
+    }
+
+    fn notify_file_item(&mut self, item_id: i64) {
+        match self.backend.approve_file(item_id) {
+            Ok(filed) => {
+                self.undo.push(UndoEntry {
+                    operation_id: filed.operation_id,
+                    name: filed.original_name.clone(),
+                    kind: "move",
+                });
+                if self.was_visible {
+                    let message = filed_message(&filed, &filed.target_name);
+                    self.success(message, None);
+                }
+                self.refresh_all();
+                let toast = notify::filed_toast(&filed, &filed.target_name);
+                self.send_toast(toast);
+            }
+            Err(error) => {
+                if self.was_visible {
+                    self.set_error(error.clone());
+                }
+                self.refresh_all();
+                self.send_toast(notify::error_toast("Could not file the file", error));
+            }
+        }
+    }
+
+    fn notify_trash_item(&mut self, item_id: i64) {
+        match self.backend.trash_file(item_id) {
+            Ok(trashed) => {
+                let toast = notify::trashed_toast(&trashed);
+                self.remember_trash(trashed);
+                self.refresh_all();
+                self.send_toast(toast);
+            }
+            Err(error) => {
+                if self.was_visible {
+                    self.set_error(error.clone());
+                }
+                self.refresh_all();
+                self.send_toast(notify::error_toast(
+                    "Could not move the file to Trash",
+                    error,
+                ));
+            }
+        }
+    }
+
+    fn notify_ignore_item(&mut self, item_id: i64) {
+        let name = self
+            .inbox
+            .iter()
+            .find(|item| item.id == item_id)
+            .map(|item| item.name.clone());
+        match self.backend.ignore_file(item_id) {
+            Ok(()) => {
+                if self.was_visible {
+                    self.info(format!(
+                        "Ignored “{}”. The file stays where it is.",
+                        name.as_deref().unwrap_or("file")
+                    ));
+                }
+                self.refresh_all();
+            }
+            Err(error) => {
+                if self.was_visible {
+                    self.set_error(error.clone());
+                }
+                self.refresh_all();
+                self.send_toast(notify::error_toast("Could not ignore the file", error));
+            }
+        }
+    }
+
+    fn notify_open_item(&mut self, item_id: i64, reveal: bool) {
+        let result = self.backend.file_path(item_id).and_then(|path| {
+            if reveal {
+                self.backend.reveal_path(&path)
+            } else {
+                self.backend.open_path(&path)
+            }
+        });
+        if let Err(error) = result {
+            if self.was_visible {
+                self.set_error(error.clone());
+            }
+            self.refresh_all();
+            let title = if reveal {
+                "Could not reveal the file"
+            } else {
+                "Could not open the file"
+            };
+            self.send_toast(notify::error_toast(title, error));
+        }
+    }
+
+    fn notify_undo(&mut self, operation_id: i64) {
+        match self.backend.undo_operation(operation_id) {
+            Ok(()) => {
+                self.undo.retain(|entry| entry.operation_id != operation_id);
+                self.refresh_all();
+                let name = self
+                    .history
+                    .iter()
+                    .find(|entry| entry.id == operation_id)
+                    .map(|entry| entry.file_name.clone())
+                    .unwrap_or_else(|| "file".to_owned());
+                if self.was_visible {
+                    self.success(format!("Restored “{name}”."), None);
+                }
+                self.send_toast(notify::restored_toast(&name));
+            }
+            Err(error) => {
+                if self.was_visible {
+                    self.set_error(error.clone());
+                }
+                self.refresh_all();
+                self.send_toast(notify::error_toast("Could not undo", error));
+            }
+        }
+    }
+
     fn handle_keys(&mut self, ctx: &egui::Context) {
         let widget_focused = ctx.memory(|memory| memory.focused().is_some());
         let (escape, undo, down, up, enter, choose, trash, ignore, open, reveal, view_keys) = ctx
@@ -518,103 +739,112 @@ impl DriftApp {
     }
 
     fn draw_header(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette;
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Drift")
-                    .size(21.0)
-                    .strong()
-                    .color(self.palette.ink),
+                    .font(theme::semibold(22.0))
+                    .color(palette.ink),
             );
-            ui.add_space(18.0);
-            for (view, number, title, key) in [
-                (View::Inbox, "01", "Inbox", "1"),
-                (View::Folders, "02", "Folders", "2"),
-                (View::Rules, "03", "Rules", "3"),
-                (View::History, "04", "History", "4"),
-                (View::Settings, "05", "Settings", "5"),
-            ] {
-                if matches!(view, View::Settings) {
-                    ui.separator();
-                }
-                let count = match view {
-                    View::Inbox => Some(self.inbox.len()),
-                    View::Folders => Some(self.folders.len()),
-                    _ => None,
-                };
-                let label = match count {
-                    Some(count) => format!("{number} {title}  {count}"),
-                    None => format!("{number} {title}"),
-                };
-                let response = ui.add(
-                    egui::Button::new(label)
-                        .min_size(Vec2::new(104.0, 30.0))
-                        .selected(self.view == view),
-                );
-                response.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::accesskit::Role::Button,
-                        true,
-                        self.view == view,
-                        format!("{title} view. Press {key} to open."),
-                    )
-                });
-                if response.clicked() {
-                    self.set_view(view);
-                }
-                response.on_hover_text(format!("{title} view · press {key}"));
-            }
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("File inbox")
+                    .font(theme::regular(13.5))
+                    .color(palette.muted),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let status = if self.status.paused {
-                    ("Paused", self.palette.amber)
-                } else if !self.status.hotkey_registered {
-                    ("No hotkey", self.palette.rose)
-                } else if self.status.inbox_count > 0 {
-                    ("Files to review", self.palette.sage)
-                } else if self.status.watched_folder_count == 0 {
-                    ("No folders", self.palette.muted)
-                } else {
-                    ("Watching", self.palette.sage)
-                };
-                ui.label(
-                    RichText::new(status.0.to_uppercase())
-                        .small()
-                        .monospace()
-                        .strong()
-                        .color(status.1),
-                )
-                .on_hover_text(self.status.hotkey_hint.as_deref().unwrap_or(
-                    if self.status.paused {
-                        "Folder watching is paused."
-                    } else {
-                        "Drift is watching your selected folders."
-                    },
-                ));
                 let pause_label = if self.status.paused {
                     "Resume"
                 } else {
                     "Pause"
                 };
-                let pause = ui.button(pause_label);
-                pause.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::accesskit::Role::Button,
-                        true,
-                        if self.status.paused {
-                            "Resume watching folders."
-                        } else {
-                            "Pause watching folders."
-                        },
+                let pause_description = if self.status.paused {
+                    "Resume watching folders"
+                } else {
+                    "Pause watching folders"
+                };
+                if plain_button(ui, pause_label, pause_description).clicked() {
+                    let _ = self.native.sender.send(AppEvent::TogglePause);
+                }
+
+                let (label, fill, stroke, text_color, tip) = if self.status.paused {
+                    (
+                        "Paused",
+                        palette.pale_amber,
+                        palette.amber,
+                        palette.amber,
+                        "Folder watching is paused.",
                     )
-                });
-                if pause
-                    .on_hover_text(if self.status.paused {
-                        "Resume watching folders"
-                    } else {
-                        "Pause watching folders"
-                    })
-                    .clicked()
+                } else if !self.status.hotkey_registered {
+                    (
+                        "No hotkey",
+                        palette.pale_rose,
+                        palette.rose,
+                        palette.rose,
+                        self.status
+                            .hotkey_hint
+                            .as_deref()
+                            .unwrap_or("The global shortcut could not be registered."),
+                    )
+                } else if self.status.inbox_count > 0 {
+                    (
+                        "To review",
+                        palette.pale_blue,
+                        palette.blue,
+                        palette.blue,
+                        "New files are waiting in the Inbox.",
+                    )
+                } else if self.status.watched_folder_count == 0 {
+                    (
+                        "No folders",
+                        palette.faint,
+                        palette.line,
+                        palette.muted,
+                        "Add a folder for Drift to watch.",
+                    )
+                } else {
+                    (
+                        "Watching",
+                        palette.pale_sage,
+                        palette.sage,
+                        palette.sage,
+                        "Drift is watching your selected folders.",
+                    )
+                };
+                badge(ui, fill, stroke, text_color, label).on_hover_text(tip);
+            });
+        });
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            for (view, title, key, count) in [
+                (View::Inbox, "Inbox", "1", Some(self.inbox.len())),
+                (View::Folders, "Folders", "2", Some(self.folders.len())),
+                (View::Rules, "Rules", "3", None),
+                (View::History, "History", "4", None),
+            ] {
+                let label = match count {
+                    Some(count) => format!("{title}  {count}"),
+                    None => title.to_owned(),
+                };
+                let hint = format!("{title} view · press {key}");
+                let access = format!("{title} view. Press {key} to open.");
+                if nav_tab(ui, &palette, &label, self.view == view, &hint, &access).clicked() {
+                    self.set_view(view);
+                }
+            }
+            ui.add_space(8.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if nav_tab(
+                    ui,
+                    &palette,
+                    "Settings",
+                    self.view == View::Settings,
+                    "Settings · press 5",
+                    "Settings view. Press 5 to open.",
+                )
+                .clicked()
                 {
-                    let _ = self.native.sender.send(NativeEvent::TogglePause);
+                    self.set_view(View::Settings);
                 }
             });
         });
@@ -628,49 +858,37 @@ impl DriftApp {
         else {
             return;
         };
-        let (color, label) = match tone {
-            NoticeTone::Info => (self.palette.blue, "Info"),
-            NoticeTone::Success => (self.palette.sage, "Done"),
-            NoticeTone::Error => (self.palette.rose, "Error"),
+        let palette = self.palette;
+        let (color, fill, label) = match tone {
+            NoticeTone::Info => (palette.blue, palette.pale_blue, "Info"),
+            NoticeTone::Success => (palette.sage, palette.pale_sage, "Done"),
+            NoticeTone::Error => (palette.rose, palette.pale_rose, "Error"),
         };
         let mut learn_clicked = false;
         let mut dismiss_clicked = false;
-        let fill = match tone {
-            NoticeTone::Info => self.palette.faint,
-            NoticeTone::Success => self.palette.pale_sage,
-            NoticeTone::Error => self.palette.pale_rose,
-        };
         egui::Frame::new()
             .fill(fill)
             .stroke(Stroke::new(1.5, color))
-            .corner_radius(2)
-            .inner_margin(10)
+            .corner_radius(8)
+            .inner_margin(12)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(label).strong().color(color));
-                    ui.label(&text);
-                    let mut learn_clicked_now = false;
-                    if learn_from.is_some() {
-                        let always = ui.button("Always");
-                        always.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::accesskit::Role::Button,
-                                true,
-                                "Always create a rule for files like this.",
-                            )
-                        });
-                        learn_clicked_now = always
-                            .on_hover_text("Create a rule for similar files")
-                            .clicked();
-                    }
-                    if learn_clicked_now {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(label)
+                            .font(theme::semibold(14.0))
+                            .color(color),
+                    );
+                    ui.label(
+                        RichText::new(&text)
+                            .font(theme::regular(14.0))
+                            .color(palette.ink),
+                    );
+                    if learn_from.is_some()
+                        && plain_button(ui, "Always", "Create a rule for similar files").clicked()
+                    {
                         learn_clicked = true;
                     }
-                    if ui
-                        .button("Dismiss")
-                        .on_hover_text("Close this message")
-                        .clicked()
-                    {
+                    if plain_button(ui, "Dismiss", "Close this message").clicked() {
                         dismiss_clicked = true;
                     }
                 });
@@ -689,9 +907,14 @@ impl DriftApp {
     }
 
     fn draw_inbox(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette;
         if !self.loaded {
             ui.centered_and_justified(|ui| {
-                ui.label("Starting Drift…");
+                ui.label(
+                    RichText::new("Starting Drift…")
+                        .font(theme::regular(15.0))
+                        .color(palette.muted),
+                );
             });
             return;
         }
@@ -702,8 +925,9 @@ impl DriftApp {
         } else {
             format!("{} files waiting", self.inbox.len())
         };
-        section_heading(ui, &self.palette, "01", "Inbox", &subtitle);
+        page_heading(ui, &palette, "Inbox", &subtitle);
         ui.add_space(12.0);
+
         if self.inbox.is_empty() {
             let (title, body) = if self.folders.is_empty() {
                 (
@@ -721,135 +945,131 @@ impl DriftApp {
                     "New files in watched folders will appear here when they are ready.",
                 )
             };
-            ui.vertical(|ui| {
-                ui.add_space(24.0);
-                ui.label(
-                    RichText::new("01 — INBOX")
-                        .small()
-                        .monospace()
-                        .strong()
-                        .color(self.palette.accent),
-                );
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(title)
-                        .size(25.0)
-                        .strong()
-                        .color(self.palette.ink),
-                );
-                ui.add_space(6.0);
-                ui.label(RichText::new(body).color(self.palette.muted));
-                ui.add_space(14.0);
-                if self.folders.is_empty() {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add_space(22.0);
                     ui.label(
-                        RichText::new("1. Add a folder.  2. New files appear here.")
-                            .small()
-                            .monospace()
-                            .color(self.palette.muted),
+                        RichText::new(title)
+                            .font(theme::semibold(24.0))
+                            .color(palette.ink),
                     );
-                    ui.add_space(10.0);
-                    if ui
-                        .button("Add folder…")
-                        .on_hover_text("Choose a folder for Drift to watch")
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(body)
+                            .font(theme::regular(15.0))
+                            .color(palette.muted),
+                    );
+                    ui.add_space(16.0);
+                    if self.folders.is_empty() {
+                        ui.label(
+                            RichText::new("1. Add a folder.   2. New files appear here.")
+                                .font(theme::mono(13.0))
+                                .color(palette.muted),
+                        );
+                        ui.add_space(12.0);
+                        if primary_button(
+                            ui,
+                            &palette,
+                            "Add folder…",
+                            "",
+                            "Choose a folder for Drift to watch",
+                        )
                         .clicked()
-                    {
-                        self.add_folder();
+                        {
+                            self.add_folder();
+                        }
+                    } else if self.folders.iter().all(|folder| folder.missing) {
+                        ui.label(
+                            RichText::new("1. Open Folders.   2. Check the folder path.")
+                                .font(theme::mono(13.0))
+                                .color(palette.muted),
+                        );
+                        ui.add_space(12.0);
+                        if plain_button(ui, "Open Folders", "Review watched folders").clicked() {
+                            self.set_view(View::Folders);
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "Watching {} {}",
+                                self.folders.len(),
+                                if self.folders.len() == 1 {
+                                    "folder"
+                                } else {
+                                    "folders"
+                                }
+                            ))
+                            .font(theme::mono(13.0))
+                            .color(palette.muted),
+                        );
                     }
-                } else if self.folders.iter().all(|folder| folder.missing) {
-                    ui.label(
-                        RichText::new("1. Open Folders.  2. Check the folder path.")
-                            .small()
-                            .monospace()
-                            .color(self.palette.muted),
-                    );
-                    ui.add_space(10.0);
-                    if ui
-                        .button("Open Folders")
-                        .on_hover_text("Review watched folders")
-                        .clicked()
-                    {
-                        self.set_view(View::Folders);
-                    }
-                } else {
-                    ui.label(
-                        RichText::new(format!(
-                            "WATCHING {} {}",
-                            self.folders.len(),
-                            if self.folders.len() == 1 {
-                                "FOLDER"
-                            } else {
-                                "FOLDERS"
-                            }
-                        ))
-                        .small()
-                        .monospace()
-                        .color(self.palette.muted),
-                    );
-                }
-            });
+                });
             return;
         }
 
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("FILE")
-                    .small()
-                    .monospace()
-                    .strong()
-                    .color(self.palette.muted),
+                    .font(theme::mono(12.5))
+                    .color(palette.muted),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new("SIZE")
-                        .small()
-                        .monospace()
-                        .strong()
-                        .color(self.palette.muted),
+                        .font(theme::mono(12.5))
+                        .color(palette.muted),
                 );
             });
         });
+        ui.add_space(2.0);
         ui.separator();
 
-        // Reserve the separator and action row below the list. Without this,
-        // a full-height scroll area pushes those controls outside the window.
-        let list_max_height = (ui.available_height() - 58.0).max(120.0);
+        // Reserve the action bar below the list so a full-height scroll area
+        // can never push the primary controls outside the content panel.
+        let list_height = (ui.available_height() - 54.0).max(40.0);
         egui::ScrollArea::vertical()
-            .max_height(list_max_height)
+            .max_height(list_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for (index, item) in self.inbox.clone().iter().enumerate() {
                     let selected = self.selected == index;
-                    let row_response = egui::Frame::new()
+                    let row = egui::Frame::new()
                         .fill(if selected {
-                            self.palette.selected
+                            palette.selected
                         } else {
-                            self.palette.surface
+                            palette.faint
                         })
                         .stroke(Stroke::new(
-                            1.0,
+                            if selected { 2.0 } else { 1.0 },
                             if selected {
-                                self.palette.accent
+                                palette.accent_edge
                             } else {
-                                self.palette.line
+                                palette.line
                             },
                         ))
-                        .corner_radius(2)
+                        .corner_radius(8)
                         .inner_margin(10)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(kind_mark(item))
-                                        .monospace()
-                                        .strong()
-                                        .color(if selected {
-                                            self.palette.accent
-                                        } else {
-                                            self.palette.ink
-                                        })
-                                        .background_color(self.palette.faint),
+                                        .font(theme::mono(12.5))
+                                        .color(palette.accent_text),
                                 );
-                                let response = ui.selectable_label(selected, item.name.clone());
-                                response.widget_info(|| {
+                                let name = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&item.name)
+                                            .font(if selected {
+                                                theme::semibold(15.5)
+                                            } else {
+                                                theme::medium(15.0)
+                                            })
+                                            .color(palette.ink),
+                                    )
+                                    .sense(Sense::click()),
+                                );
+                                name.widget_info(|| {
                                     egui::WidgetInfo::selected(
                                         egui::accesskit::Role::Button,
                                         true,
@@ -863,24 +1083,28 @@ impl DriftApp {
                                         ),
                                     )
                                 });
-                                if response.clicked() {
-                                    self.selected = index;
-                                    response.surrender_focus();
+                                if name.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
-                                response.on_hover_text(format!(
+                                if name.clicked() {
+                                    self.selected = index;
+                                    name.surrender_focus();
+                                }
+                                name.on_hover_text(format!(
                                     "Select file. Full path: {}",
                                     item.path
                                 ));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
                                         RichText::new(format_bytes(item.size_bytes))
-                                            .monospace()
-                                            .color(self.palette.muted),
+                                            .font(theme::mono(13.0))
+                                            .color(palette.muted),
                                     )
                                     .on_hover_text("File size");
                                 });
                             });
-                            ui.horizontal(|ui| {
+                            ui.add_space(2.0);
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     RichText::new(format!(
                                         "{} · {} · {}",
@@ -888,17 +1112,16 @@ impl DriftApp {
                                         file_caption(item),
                                         relative_time(item.detected_at_ms)
                                     ))
-                                    .small()
-                                    .monospace()
-                                    .color(self.palette.muted),
+                                    .font(theme::mono(12.5))
+                                    .color(palette.muted),
                                 );
                                 if let Some(duplicate) = &item.duplicate {
-                                    ui.label(
-                                        RichText::new(format!("COPY OF {}", duplicate.of_name))
-                                            .small()
-                                            .monospace()
-                                            .strong()
-                                            .color(self.palette.blue),
+                                    badge(
+                                        ui,
+                                        palette.pale_blue,
+                                        palette.blue,
+                                        palette.blue,
+                                        &format!("Duplicate of {}", duplicate.of_name),
                                     )
                                     .on_hover_text(format!(
                                         "Same file contents as {} at {}",
@@ -906,69 +1129,74 @@ impl DriftApp {
                                     ));
                                 }
                             });
+                            ui.add_space(3.0);
                             if let Some(suggestion) = &item.suggestion {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(
-                                        RichText::new("→").strong().color(self.palette.accent),
+                                        RichText::new("→")
+                                            .font(theme::semibold(15.0))
+                                            .color(palette.accent_text),
                                     );
                                     ui.label(
                                         RichText::new(&suggestion.destination_display)
-                                            .monospace()
-                                            .color(self.palette.ink),
+                                            .font(theme::mono(13.5))
+                                            .color(palette.ink),
                                     );
                                     ui.label(
                                         RichText::new(format!("via {}", suggestion.rule_name))
-                                            .small()
-                                            .color(self.palette.muted),
+                                            .font(theme::regular(13.0))
+                                            .color(palette.muted),
                                     );
                                     if suggestion.renamed {
                                         ui.label(
                                             RichText::new(format!(
-                                                "as {}",
+                                                "renamed to {}",
                                                 suggestion.suggested_name
                                             ))
-                                            .small()
-                                            .color(self.palette.muted),
+                                            .font(theme::regular(13.0))
+                                            .color(palette.muted),
                                         );
                                     }
                                 });
                             } else {
-                                ui.label(
-                                    RichText::new("No rule — press E to choose")
-                                        .small()
-                                        .strong()
-                                        .color(self.palette.amber),
-                                )
-                                .on_hover_text("Choose a destination folder or add a rule.");
+                                ui.horizontal_wrapped(|ui| {
+                                    badge(
+                                        ui,
+                                        palette.pale_amber,
+                                        palette.amber,
+                                        palette.amber,
+                                        "No matching rule",
+                                    )
+                                    .on_hover_text("Choose a destination folder or add a rule.");
+                                    ui.label(
+                                        RichText::new("Press E to choose a folder")
+                                            .font(theme::regular(13.0))
+                                            .color(palette.muted),
+                                    );
+                                });
                             }
                         });
                     if selected {
-                        let rect = row_response.response.rect;
+                        let rect = row.response.rect;
                         ui.painter().rect_filled(
                             egui::Rect::from_min_size(
-                                egui::pos2(rect.min.x + 2.0, rect.min.y + 8.0),
-                                egui::vec2(3.0, (rect.height() - 16.0).max(0.0)),
+                                egui::pos2(rect.min.x + 1.0, rect.min.y + 10.0),
+                                egui::vec2(4.0, (rect.height() - 20.0).max(0.0)),
                             ),
-                            CornerRadius::same(1),
-                            self.palette.accent,
+                            CornerRadius::same(2),
+                            palette.accent_edge,
                         );
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                 }
             });
 
         ui.separator();
+        ui.add_space(2.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("SELECTED")
-                    .small()
-                    .monospace()
-                    .strong()
-                    .color(self.palette.muted),
-            );
             if primary_button(
                 ui,
-                &self.palette,
+                &palette,
                 "File",
                 "Enter",
                 "File using the suggested folder",
@@ -977,13 +1205,21 @@ impl DriftApp {
             {
                 self.approve_selected();
             }
-            if button(ui, "Choose", "E", "Choose a destination folder").clicked() {
+            if action_button(ui, "Choose", "E", "Choose a destination folder").clicked() {
                 self.choose_destination();
             }
-            if button(ui, "Trash", "Del", "Move this file to the system Trash").clicked() {
+            if trash_button(
+                ui,
+                &palette,
+                "Trash",
+                "Del",
+                "Move this file to the system Trash",
+            )
+            .clicked()
+            {
                 self.trash_selected();
             }
-            if button(
+            if action_button(
                 ui,
                 "Ignore",
                 "I",
@@ -993,10 +1229,10 @@ impl DriftApp {
             {
                 self.ignore_selected();
             }
-            if button(ui, "Open", "O", "Open with the default application").clicked() {
+            if action_button(ui, "Open", "O", "Open with the default application").clicked() {
                 self.open_selected(false);
             }
-            if button(ui, "Reveal", "R", "Show in the file manager").clicked() {
+            if action_button(ui, "Reveal", "R", "Show in the file manager").clicked() {
                 self.open_selected(true);
             }
         });
@@ -1020,121 +1256,130 @@ impl DriftApp {
     }
 
     fn draw_folders(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                section_heading(
+                page_heading(
                     ui,
-                    &self.palette,
-                    "02",
+                    &palette,
                     "Watched folders",
                     "Only new arrivals are collected; existing files are left alone.",
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .button("Add folder…")
-                    .on_hover_text("Choose a folder for Drift to watch")
-                    .clicked()
+                if primary_button(
+                    ui,
+                    &palette,
+                    "Add folder…",
+                    "",
+                    "Choose a folder for Drift to watch",
+                )
+                .clicked()
                 {
                     self.add_folder();
                 }
             });
         });
         ui.add_space(12.0);
-        if self.folders.is_empty() {
-            ui.label("No folders yet. Add one to start collecting new files.");
-        }
-        for (index, folder) in self.folders.clone().iter().enumerate() {
-            egui::Frame::new()
-                .fill(self.palette.surface)
-                .stroke(Stroke::new(1.0, self.palette.line))
-                .corner_radius(2)
-                .inner_margin(10)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("{:02}", index + 1))
-                                .monospace()
-                                .strong()
-                                .color(self.palette.accent),
-                        );
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(&folder.name).strong());
-                            ui.label(
-                                RichText::new(&folder.path)
-                                    .small()
-                                    .monospace()
-                                    .color(self.palette.muted),
-                            );
-                            if folder.missing {
+
+        let scroll_height = ui.available_height().max(100.0);
+        egui::ScrollArea::vertical()
+            .max_height(scroll_height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.folders.is_empty() {
+                    ui.label(
+                        RichText::new("No folders yet. Add one to start collecting new files.")
+                            .font(theme::regular(14.5))
+                            .color(palette.muted),
+                    );
+                }
+                for (index, folder) in self.folders.clone().iter().enumerate() {
+                    egui::Frame::new()
+                        .fill(palette.faint)
+                        .stroke(Stroke::new(1.0, palette.line))
+                        .corner_radius(8)
+                        .inner_margin(12)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("NOT FOUND")
-                                        .small()
-                                        .monospace()
-                                        .strong()
-                                        .color(self.palette.amber),
+                                    RichText::new(format!("{:02}", index + 1))
+                                        .font(theme::mono(13.0))
+                                        .color(palette.accent_text),
                                 );
-                            }
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(&folder.name)
+                                            .font(theme::semibold(15.0))
+                                            .color(palette.ink),
+                                    );
+                                    ui.label(
+                                        RichText::new(&folder.path)
+                                            .font(theme::mono(12.5))
+                                            .color(palette.muted),
+                                    );
+                                    if folder.missing {
+                                        badge(
+                                            ui,
+                                            palette.pale_amber,
+                                            palette.amber,
+                                            palette.amber,
+                                            "Folder not found",
+                                        );
+                                    }
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if plain_button(
+                                        ui,
+                                        "Remove",
+                                        &format!("Stop watching {}", folder.name),
+                                    )
+                                    .clicked()
+                                    {
+                                        if let Err(error) = self.backend.remove_folder(folder.id) {
+                                            self.set_error(error);
+                                        } else {
+                                            self.info(format!("Stopped watching {}.", folder.name));
+                                            self.refresh_all();
+                                        }
+                                    }
+                                });
+                            });
                         });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .button("Remove")
-                                .on_hover_text(format!("Stop watching {}", folder.name))
-                                .clicked()
-                            {
-                                if let Err(error) = self.backend.remove_folder(folder.id) {
-                                    self.set_error(error);
-                                } else {
-                                    self.info(format!("Stopped watching {}.", folder.name));
-                                    self.refresh_all();
-                                }
-                            }
-                        });
-                    });
-                });
-            ui.add_space(6.0);
-        }
+                    ui.add_space(8.0);
+                }
+            });
     }
 
     fn draw_rules(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                section_heading(
+                page_heading(
                     ui,
-                    &self.palette,
-                    "03",
+                    &palette,
                     "Rules",
                     "Highest priority wins; ties go to the rule listed first.",
                 );
+                ui.add_space(2.0);
                 ui.label(
                     RichText::new(self.rules.path.as_str())
-                        .small()
-                        .monospace()
-                        .color(self.palette.muted),
+                        .font(theme::mono(12.5))
+                        .color(palette.muted),
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .button("Edit")
-                    .on_hover_text("Open rules.toml in your text editor")
-                    .clicked()
+                if plain_button(ui, "Edit", "Open rules.toml in your text editor").clicked()
                     && let Err(error) = self.backend.open_rules()
                 {
                     self.set_error(error);
                 }
-                if ui
-                    .button("Reveal")
-                    .on_hover_text("Show rules.toml in the file manager")
-                    .clicked()
+                if plain_button(ui, "Reveal", "Show rules.toml in the file manager").clicked()
                     && let Err(error) = self.backend.reveal_rules()
                 {
                     self.set_error(error);
                 }
-                if ui
-                    .button("Reload")
-                    .on_hover_text("Reload rules.toml now")
-                    .clicked()
-                {
+                if plain_button(ui, "Reload", "Reload rules.toml now").clicked() {
                     if let Err(error) = self.backend.reload_rules() {
                         self.set_error(error);
                     } else {
@@ -1144,465 +1389,442 @@ impl DriftApp {
             });
         });
         ui.add_space(12.0);
-        if let Some(error) = &self.rules.error {
-            egui::Frame::new()
-                .fill(self.palette.pale_rose)
-                .stroke(Stroke::new(1.5, self.palette.rose))
-                .inner_margin(10)
-                .corner_radius(2)
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("Rules could not be loaded")
-                            .strong()
-                            .color(self.palette.rose),
-                    );
-                    ui.label(error);
-                });
-            ui.add_space(8.0);
-        }
-        if self.rules.rules.is_empty() {
-            ui.label("No rules yet. Add a [[rules]] entry to rules.toml and save the file.");
-            return;
-        }
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for rule in &self.rules.rules {
-                egui::Frame::new()
-                    .fill(self.palette.surface)
-                    .stroke(Stroke::new(1.0, self.palette.line))
-                    .corner_radius(2)
-                    .inner_margin(10)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+
+        let scroll_height = ui.available_height().max(100.0);
+        egui::ScrollArea::vertical()
+            .max_height(scroll_height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if let Some(error) = &self.rules.error {
+                    egui::Frame::new()
+                        .fill(palette.pale_rose)
+                        .stroke(Stroke::new(1.5, palette.rose))
+                        .inner_margin(12)
+                        .corner_radius(8)
+                        .show(ui, |ui| {
                             ui.label(
-                                RichText::new(format!("{}", rule.priority))
-                                    .monospace()
-                                    .strong()
-                                    .color(self.palette.accent),
+                                RichText::new("Rules could not be loaded")
+                                    .font(theme::semibold(15.0))
+                                    .color(palette.rose),
                             );
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(&rule.name).strong());
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(error)
+                                    .font(theme::regular(14.0))
+                                    .color(palette.ink),
+                            );
+                        });
+                    ui.add_space(10.0);
+                }
+                if self.rules.rules.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "No rules yet. Add a [[rules]] entry to rules.toml and save the file.",
+                        )
+                        .font(theme::regular(14.5))
+                        .color(palette.muted),
+                    );
+                    return;
+                }
+                for rule in &self.rules.rules {
+                    egui::Frame::new()
+                        .fill(palette.faint)
+                        .stroke(Stroke::new(1.0, palette.line))
+                        .corner_radius(8)
+                        .inner_margin(12)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(&rule.description)
-                                        .small()
-                                        .color(self.palette.muted),
+                                    RichText::new(format!("{}", rule.priority))
+                                        .font(theme::mono(14.0))
+                                        .color(palette.accent_text),
                                 );
-                                ui.label(
-                                    RichText::new(format!("→ {}", rule.destination))
-                                        .small()
-                                        .monospace(),
-                                );
-                                if let Some(filename) = &rule.filename {
+                                ui.vertical(|ui| {
                                     ui.label(
-                                        RichText::new(format!("Filename: {filename}"))
-                                            .small()
-                                            .color(self.palette.muted),
+                                        RichText::new(&rule.name)
+                                            .font(theme::semibold(15.0))
+                                            .color(palette.ink),
                                     );
-                                }
+                                    ui.label(
+                                        RichText::new(&rule.description)
+                                            .font(theme::regular(13.5))
+                                            .color(palette.muted),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(format!("→ {}", rule.destination))
+                                            .font(theme::mono(13.0))
+                                            .color(palette.ink),
+                                    );
+                                    if let Some(filename) = &rule.filename {
+                                        ui.label(
+                                            RichText::new(format!("Filename: {filename}"))
+                                                .font(theme::regular(13.0))
+                                                .color(palette.muted),
+                                        );
+                                    }
+                                });
                             });
                         });
-                    });
-                ui.add_space(6.0);
-            }
-        });
+                    ui.add_space(8.0);
+                }
+            });
     }
 
     fn draw_history(&mut self, ui: &mut egui::Ui) {
-        section_heading(
+        let palette = self.palette;
+        page_heading(
             ui,
-            &self.palette,
-            "04",
+            &palette,
             "History",
             "Recent moves and trashes. Undo restores files when possible.",
         );
         ui.add_space(12.0);
-        if self.history.is_empty() {
-            ui.label("Nothing filed or trashed yet.");
-            return;
-        }
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for entry in self.history.clone() {
-                egui::Frame::new()
-                    .fill(self.palette.surface)
-                    .stroke(Stroke::new(1.0, self.palette.line))
-                    .corner_radius(2)
-                    .inner_margin(10)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(&entry.file_name).strong());
-                                let action = history_action(&entry);
-                                ui.label(RichText::new(action).color(self.palette.muted));
-                                ui.label(
-                                    RichText::new(relative_time(
-                                        entry.completed_at_ms.unwrap_or(entry.created_at_ms),
-                                    ))
-                                    .small()
-                                    .monospace()
-                                    .color(self.palette.muted),
-                                );
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if entry.can_undo
-                                    && ui
-                                        .button("Undo")
-                                        .on_hover_text(format!("Restore {}", entry.file_name))
+        let scroll_height = ui.available_height().max(100.0);
+        egui::ScrollArea::vertical()
+            .max_height(scroll_height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.history.is_empty() {
+                    ui.label(
+                        RichText::new("Nothing filed or trashed yet.")
+                            .font(theme::regular(14.5))
+                            .color(palette.muted),
+                    );
+                    return;
+                }
+                for entry in self.history.clone() {
+                    egui::Frame::new()
+                        .fill(palette.faint)
+                        .stroke(Stroke::new(1.0, palette.line))
+                        .corner_radius(8)
+                        .inner_margin(12)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(&entry.file_name)
+                                            .font(theme::semibold(15.0))
+                                            .color(palette.ink),
+                                    );
+                                    ui.label(
+                                        RichText::new(history_action(&entry))
+                                            .font(theme::regular(13.5))
+                                            .color(palette.muted),
+                                    );
+                                    ui.label(
+                                        RichText::new(relative_time(
+                                            entry.completed_at_ms.unwrap_or(entry.created_at_ms),
+                                        ))
+                                        .font(theme::mono(12.5))
+                                        .color(palette.muted),
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if entry.can_undo
+                                        && plain_button(
+                                            ui,
+                                            "Undo",
+                                            &format!("Restore {}", entry.file_name),
+                                        )
                                         .clicked()
-                                {
-                                    self.undo_history(&entry);
-                                }
+                                    {
+                                        self.undo_history(&entry);
+                                    }
+                                });
                             });
                         });
-                    });
-                ui.add_space(6.0);
-            }
-        });
+                    ui.add_space(8.0);
+                }
+            });
     }
 
     fn draw_settings(&mut self, ui: &mut egui::Ui) {
-        section_heading(
-            ui,
-            &self.palette,
-            "05",
-            "Settings",
-            "Preferences apply right away.",
-        );
+        let palette = self.palette;
+        page_heading(ui, &palette, "Settings", "Preferences apply right away.");
         ui.add_space(12.0);
 
-        // Appearance: System follows the OS; Light/Dark are explicit overrides.
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Appearance").strong());
-                ui.label(
-                    RichText::new("Follow your system, or choose Light or Dark.")
-                        .small()
-                        .color(self.palette.muted),
+        let scroll_height = ui.available_height().max(100.0);
+        egui::ScrollArea::vertical()
+            .max_height(scroll_height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Appearance: System follows the OS; Light/Dark are explicit overrides.
+                settings_row(
+                    ui,
+                    &palette,
+                    "Appearance",
+                    "Follow your system, or choose Light or Dark.",
+                    |ui| {
+                        let current = self.backend.theme();
+                        // Added Dark-first so the row reads System | Light | Dark.
+                        for (label, value, desc) in [
+                            ("Dark", Some(ThemeMode::Dark), "Always use the dark appearance."),
+                            ("Light", Some(ThemeMode::Light), "Always use the light appearance."),
+                            (
+                                "System",
+                                None,
+                                "Follow your operating system light or dark appearance.",
+                            ),
+                        ] {
+                            let selected = current == value;
+                            let access = format!("Appearance: {label}. {desc}");
+                            if segment_button(ui, &palette, label, selected, &access)
+                                .on_hover_text(desc)
+                                .clicked()
+                                && let Err(error) = self.backend.set_theme(value)
+                            {
+                                self.set_error(error);
+                            }
+                        }
+                    },
                 );
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let current = self.backend.theme();
-                // Added Dark-first so the row reads System | Light | Dark.
-                for (label, value, desc) in [
-                    (
-                        "Dark",
-                        Some(ThemeMode::Dark),
-                        "Always use the dark appearance.",
-                    ),
-                    (
-                        "Light",
-                        Some(ThemeMode::Light),
-                        "Always use the light appearance.",
-                    ),
-                    (
-                        "System",
-                        None,
-                        "Follow your operating system light or dark appearance.",
-                    ),
-                ] {
-                    let selected = current == value;
-                    let button = ui.add(egui::Button::new(label).selected(selected));
-                    button.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::accesskit::Role::Button,
-                            true,
-                            selected,
-                            format!("Appearance: {label}. {desc}"),
+                settings_divider(ui);
+
+                // Accent color.
+                let system_accent = self.backend.system_accent();
+                let accent_description = if system_accent {
+                    "Follow your desktop accent color."
+                } else {
+                    "Use Drift's accent color."
+                };
+                settings_row(
+                    ui,
+                    &palette,
+                    "Accent color",
+                    accent_description,
+                    |ui| {
+                        let access = format!(
+                            "System accent. Currently {}.",
+                            if system_accent { "on" } else { "off" }
+                        );
+                        let response = switch(ui, &palette, system_accent, &access).on_hover_text(
+                            if system_accent {
+                                "Use Drift's accent instead"
+                            } else {
+                                "Use your desktop accent color"
+                            },
+                        );
+                        if widget_activated(ui, &response)
+                            && let Err(error) = self.backend.set_system_accent(!system_accent)
+                        {
+                            self.set_error(error);
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "#{:02X}{:02X}{:02X}",
+                                palette.accent.r(),
+                                palette.accent.g(),
+                                palette.accent.b()
+                            ))
+                            .font(theme::mono(13.0))
+                            .color(palette.muted),
                         )
+                        .on_hover_text("Current accent color");
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(20.0, 20.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(5),
+                            palette.accent,
+                        );
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(5),
+                            Stroke::new(1.0, palette.control_border),
+                            egui::StrokeKind::Inside,
+                        );
+                    },
+                );
+                settings_divider(ui);
+
+                // Notifications.
+                settings_row(
+                    ui,
+                    &palette,
+                    "Notifications",
+                    "Show desktop alerts with file actions when new files arrive while Drift is in the background.",
+                    |ui| {
+                        let enabled = self.backend.notifications();
+                        let access = format!(
+                            "Notifications. Currently {}.",
+                            if enabled { "on" } else { "off" }
+                        );
+                        let response =
+                            switch(ui, &palette, enabled, &access).on_hover_text(if enabled {
+                                "Stay silent when new files arrive"
+                            } else {
+                                "Notify me when new files arrive"
+                            });
+                        if widget_activated(ui, &response)
+                            && let Err(error) = self.backend.set_notifications(!enabled)
+                        {
+                            self.set_error(error);
+                        }
+                    },
+                );
+                ui.add_space(8.0);
+                if !self.notification_status.available {
+                    let message = self
+                        .notification_status
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| "Desktop notifications are blocked by the operating system.".to_owned());
+                    egui::Frame::new()
+                        .fill(palette.pale_amber)
+                        .stroke(Stroke::new(1.5, palette.amber))
+                        .corner_radius(8)
+                        .inner_margin(10)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(message)
+                                        .font(theme::regular(13.5))
+                                        .color(palette.ink),
+                                );
+                                if plain_button(
+                                    ui,
+                                    "Open notification settings",
+                                    "Open your operating system's notification settings",
+                                )
+                                .clicked()
+                                    && let Err(error) = notify::open_system_settings()
+                                {
+                                    self.set_error(error);
+                                }
+                            });
+                        });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        if plain_button(
+                            ui,
+                            "Send test notification",
+                            "Show a sample notification using Drift's notification pipeline",
+                        )
+                        .clicked()
+                        {
+                            notify::show(notify::test_toast(), self.native.sender.clone());
+                        }
+                        if plain_button(
+                            ui,
+                            "Open notification settings",
+                            "Open your operating system's notification settings",
+                        )
+                        .clicked()
+                            && let Err(error) = notify::open_system_settings()
+                        {
+                            self.set_error(error);
+                        }
+                        ui.label(
+                            RichText::new(
+                                "No alert? Make sure notifications are allowed for Drift.",
+                            )
+                            .font(theme::regular(13.0))
+                            .color(palette.muted),
+                        );
                     });
-                    if button.on_hover_text(desc).clicked()
-                        && let Err(error) = self.backend.set_theme(value)
-                    {
-                        self.set_error(error);
-                    }
                 }
-            });
-        });
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
+                settings_divider(ui);
 
-        // Accent color.
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Accent color").strong());
-                ui.label(
-                    RichText::new("Use your system accent color.")
-                        .small()
-                        .color(self.palette.muted),
-                );
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let enabled = self.backend.system_accent();
-                let response = ui.button(if enabled { "On" } else { "Off" });
-                response.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::accesskit::Role::CheckBox,
-                        true,
-                        enabled,
-                        format!(
-                            "System accent. {}.",
-                            if enabled {
-                                "Currently on"
+                // Startup.
+                settings_row(
+                    ui,
+                    &palette,
+                    "Launch at login",
+                    "Start Drift quietly in the tray when you sign in.",
+                    |ui| {
+                        let enabled = self.status.autostart_enabled;
+                        let access = format!(
+                            "Launch at login. Currently {}.",
+                            if enabled { "on" } else { "off" }
+                        );
+                        let response =
+                            switch(ui, &palette, enabled, &access).on_hover_text(if enabled {
+                                "Turn off launching Drift when you sign in"
                             } else {
-                                "Currently off"
-                            }
-                        ),
-                    )
-                });
-                if response
-                    .on_hover_text(if enabled {
-                        "Use the Drift accent instead"
-                    } else {
-                        "Use your system accent color"
-                    })
-                    .clicked()
-                {
-                    if let Err(error) = self.backend.set_system_accent(!enabled) {
-                        self.set_error(error);
-                    }
-                }
-                let accent = self.palette.accent;
-                ui.label(
-                    RichText::new(format!(
-                        "#{:02X}{:02X}{:02X}",
-                        accent.r(),
-                        accent.g(),
-                        accent.b()
-                    ))
-                    .small()
-                    .monospace()
-                    .color(self.palette.muted),
-                )
-                .on_hover_text("Current accent color");
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), egui::Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, CornerRadius::same(2), accent);
-            });
-        });
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        // Notifications.
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Notifications").strong());
-                ui.label(
-                    RichText::new("Tell me when new files arrive in the Inbox.")
-                        .small()
-                        .color(self.palette.muted),
-                );
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let enabled = self.backend.notifications();
-                let response = ui.button(if enabled { "On" } else { "Off" });
-                response.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::accesskit::Role::CheckBox,
-                        true,
-                        enabled,
-                        format!(
-                            "Notifications. {}.",
-                            if enabled {
-                                "Currently on"
+                                "Launch Drift when you sign in"
+                            });
+                        if widget_activated(ui, &response) {
+                            if let Err(error) = self.backend.set_autostart(!enabled) {
+                                self.set_error(error);
                             } else {
-                                "Currently off"
+                                self.native.set_autostart(!enabled);
+                                self.refresh_all();
                             }
-                        ),
-                    )
-                });
-                if response
-                    .on_hover_text(if enabled {
-                        "Stay silent when new files arrive"
-                    } else {
-                        "Notify me when new files arrive"
-                    })
-                    .clicked()
-                {
-                    if let Err(error) = self.backend.set_notifications(!enabled) {
-                        self.set_error(error);
-                    }
-                }
-            });
-        });
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        // Startup.
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Launch at login").strong());
-                ui.label(
-                    RichText::new("Start Drift quietly in the tray when you sign in.")
-                        .small()
-                        .color(self.palette.muted),
+                        }
+                    },
                 );
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let enabled = self.status.autostart_enabled;
-                let response = ui.button(if enabled { "On" } else { "Off" });
-                response.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::accesskit::Role::CheckBox,
-                        true,
-                        enabled,
-                        format!(
-                            "Launch at login. {}.",
-                            if enabled {
-                                "Currently on"
-                            } else {
-                                "Currently off"
-                            }
-                        ),
-                    )
-                });
-                if response
-                    .on_hover_text(if enabled {
-                        "Turn off launching Drift when you sign in"
-                    } else {
-                        "Launch Drift when you sign in"
-                    })
-                    .clicked()
-                {
-                    if let Err(error) = self.backend.set_autostart(!enabled) {
-                        self.set_error(error);
-                    } else {
-                        self.native.set_autostart(!enabled);
-                        self.refresh_all();
-                    }
-                }
-            });
-        });
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
+                settings_divider(ui);
 
-        // Watching.
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Watching").strong());
-                ui.label(
-                    RichText::new(if self.status.paused {
+                // Watching.
+                settings_row(
+                    ui,
+                    &palette,
+                    "Watching",
+                    if self.status.paused {
                         "Paused — new files are not analyzed until you resume."
                     } else {
                         "New files in watched folders appear in the Inbox."
-                    })
-                    .small()
-                    .color(self.palette.muted),
-                );
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let pause_label = if self.status.paused {
-                    "Resume"
-                } else {
-                    "Pause"
-                };
-                let pause = ui.button(pause_label);
-                pause.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::accesskit::Role::Button,
-                        true,
-                        if self.status.paused {
-                            "Resume watching folders."
+                    },
+                    |ui| {
+                        let pause_label = if self.status.paused {
+                            "Resume"
                         } else {
-                            "Pause watching folders."
-                        },
-                    )
-                });
-                if pause
-                    .on_hover_text(if self.status.paused {
-                        "Resume watching folders"
-                    } else {
-                        "Pause watching folders"
-                    })
-                    .clicked()
-                {
-                    let _ = self.native.sender.send(NativeEvent::TogglePause);
-                }
-            });
-        });
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
+                            "Pause"
+                        };
+                        if plain_button(
+                            ui,
+                            pause_label,
+                            if self.status.paused {
+                                "Resume watching folders"
+                            } else {
+                                "Pause watching folders"
+                            },
+                        )
+                        .clicked()
+                        {
+                            let _ = self.native.sender.send(AppEvent::TogglePause);
+                        }
+                    },
+                );
+                settings_divider(ui);
 
-        // Shortcut (display-only: editable in settings.json, applied on restart).
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Global shortcut").strong());
-                ui.label(
-                    RichText::new("Edit the hotkey in settings.json, then restart Drift.")
-                        .small()
-                        .color(self.palette.muted),
+                // Shortcut (display-only: editable in settings.json, applied on restart).
+                settings_row(
+                    ui,
+                    &palette,
+                    "Global shortcut",
+                    "Edit the hotkey in settings.json, then restart Drift.",
+                    |ui| {
+                        ui.label(
+                            RichText::new(&self.status.hotkey_label)
+                                .font(theme::mono(13.5))
+                                .color(palette.ink),
+                        )
+                        .on_hover_text("Shortcut that shows or hides Drift");
+                    },
                 );
             });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(&self.status.hotkey_label)
-                        .monospace()
-                        .strong()
-                        .color(self.palette.ink),
-                )
-                .on_hover_text("Shortcut that shows or hides Drift");
-            });
-        });
     }
 
     fn draw_footer(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette;
         ui.horizontal(|ui| {
             if self.view == View::Inbox && !self.inbox.is_empty() {
-                ui.label(
-                    RichText::new("Select")
-                        .small()
-                        .monospace()
-                        .color(self.palette.muted),
-                )
-                .on_hover_text("Move with ↑ or ↓");
-                ui.separator();
-                ui.label(
-                    RichText::new("File")
-                        .small()
-                        .monospace()
-                        .color(self.palette.muted),
-                )
-                .on_hover_text("Press Enter to use the suggested folder");
-                ui.separator();
+                footer_hint(ui, &palette, "↑↓", "Select", "Move with ↑ or ↓");
+                footer_hint(ui, &palette, "Enter", "File", "Use the suggested folder");
             }
-            ui.label(
-                RichText::new("Undo")
-                    .small()
-                    .monospace()
-                    .color(self.palette.muted),
-            )
-            .on_hover_text("Press Ctrl+Z to undo the last action");
+            footer_hint(ui, &palette, "Ctrl+Z", "Undo", "Undo the last action");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let close = ui.button("Close");
-                close.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::accesskit::Role::Button,
-                        true,
-                        "Close window and leave Drift running in the tray.",
-                    )
-                });
-                if close.on_hover_text("Hide Drift · press Esc").clicked() {
-                    let _ = self.native.sender.send(NativeEvent::Hide);
+                let close = plain_button(
+                    ui,
+                    "Close",
+                    "Hide Drift and keep it running in the tray · press Esc",
+                );
+                if close.clicked() {
+                    let _ = self.native.sender.send(AppEvent::Hide);
                 }
-                if self.status.hotkey_registered {
-                    ui.label(
-                        RichText::new("Toggle")
-                            .small()
-                            .monospace()
-                            .color(self.palette.muted),
-                    )
-                    .on_hover_text(format!("Show or hide with {}", self.status.hotkey_label));
-                } else {
-                    ui.label(
-                        RichText::new("Open")
-                            .small()
-                            .monospace()
-                            .color(self.palette.muted),
-                    )
-                    .on_hover_text("Open Drift from the tray");
-                }
+                keycap(ui, &palette, "Esc").on_hover_text("Hide Drift");
             });
         });
     }
@@ -1611,20 +1833,23 @@ impl DriftApp {
 impl eframe::App for DriftApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(change) = self.changes.try_recv() {
-            self.refresh_changed(change);
+            self.refresh_changed(change, ctx);
+        }
+        for action in std::mem::take(&mut self.pending_actions) {
+            self.handle_notify_action(ctx, action);
         }
         while let Ok(event) = self.native.events.try_recv() {
             match event {
-                NativeEvent::Toggle => {
+                AppEvent::Toggle => {
                     if self.was_visible {
                         self.hide(ctx);
                     } else {
                         self.show(ctx);
                     }
                 }
-                NativeEvent::Show => self.show(ctx),
-                NativeEvent::Hide => self.hide(ctx),
-                NativeEvent::TogglePause => {
+                AppEvent::Show => self.show(ctx),
+                AppEvent::Hide => self.hide(ctx),
+                AppEvent::TogglePause => {
                     if let Err(error) = self.backend.set_paused(!self.status.paused) {
                         self.set_error(error);
                     } else {
@@ -1632,7 +1857,7 @@ impl eframe::App for DriftApp {
                         self.refresh_all();
                     }
                 }
-                NativeEvent::ToggleAutostart => {
+                AppEvent::ToggleAutostart => {
                     if let Err(error) = self.backend.set_autostart(!self.status.autostart_enabled) {
                         self.set_error(error);
                     } else {
@@ -1640,8 +1865,17 @@ impl eframe::App for DriftApp {
                         self.refresh_all();
                     }
                 }
-                NativeEvent::Quit => self.quit_requested = true,
+                AppEvent::Quit => self.quit_requested = true,
+                AppEvent::Action(action) => self.handle_notify_action(ctx, action),
             }
+        }
+
+        if self
+            .notification_status_checked_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(2))
+        {
+            self.notification_status = notify::system_status();
+            self.notification_status_checked_at = Some(Instant::now());
         }
 
         if self.pending_refocus {
@@ -1669,224 +1903,239 @@ impl eframe::App for DriftApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.palette = self.resolved_palette(&ctx);
-        apply_theme(&ctx, &self.palette);
+        theme::apply_theme(&ctx, &self.palette);
+        let palette = self.palette;
+
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(self.palette.bg)
-                    .stroke(Stroke::new(1.0, self.palette.line))
-                    .corner_radius(2)
-                    .inner_margin(16),
+                    .fill(palette.bg)
+                    .inner_margin(Margin::same(18)),
             )
             .show(ui, |ui| {
-                self.draw_header(ui);
-                ui.add_space(10.0);
-                self.draw_notice(ui);
-                ui.add_space(8.0);
-                ui.separator();
-                // Reserve the footer area first so the content frame can never
-                // grow over it at the minimum window size.
-                let content_height = (ui.available_height() - 52.0).max(180.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), content_height),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        egui::Frame::new()
-                            .fill(self.palette.surface)
-                            .stroke(Stroke::new(1.0, self.palette.line))
-                            .corner_radius(2)
-                            .inner_margin(14)
-                            .show(ui, |ui| match self.view {
-                                View::Inbox => self.draw_inbox(ui),
-                                View::Folders => self.draw_folders(ui),
-                                View::Rules => self.draw_rules(ui),
-                                View::History => self.draw_history(ui),
-                                View::Settings => self.draw_settings(ui),
-                            });
-                    },
-                );
-                ui.add_space(8.0);
-                ui.separator();
-                self.draw_footer(ui);
+                // Keep the working column readable on very wide/maximized
+                // windows instead of stretching rows across the whole screen.
+                let total_width = ui.available_width();
+                let column_width = total_width.min(1180.0);
+                let left_pad = ((total_width - column_width) / 2.0).max(0.0);
+                let full_height = ui.available_height();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(left_pad);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(column_width, full_height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            // The centering row zeroes horizontal spacing so its
+                            // padding is exact; restore the normal rhythm inside.
+                            ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
+                            self.draw_header(ui);
+                            ui.add_space(8.0);
+                            if self.notice.is_some() {
+                                self.draw_notice(ui);
+                                ui.add_space(8.0);
+                            }
+                            ui.separator();
+                            ui.add_space(10.0);
+
+                            // Pin the footer to the bottom of the remaining area and
+                            // give the content panel exactly the space above it. This
+                            // keeps the footer visible at the minimum window size even
+                            // when a view's list overflows.
+                            let area = ui.available_rect_before_wrap();
+                            let footer_height = 56.0_f32.min(area.height());
+                            let footer_top = area.max.y - footer_height;
+                            let footer_rect = egui::Rect::from_min_max(
+                                egui::pos2(area.min.x, footer_top),
+                                area.max,
+                            );
+                            let content_rect = egui::Rect::from_min_max(
+                                area.min,
+                                egui::pos2(area.max.x, (footer_top - 8.0).max(area.min.y)),
+                            );
+                            let content_height = content_rect.height().max(120.0);
+                            ui.scope_builder(
+                                egui::UiBuilder::new()
+                                    .max_rect(content_rect)
+                                    .layout(Layout::top_down(Align::Min)),
+                                |ui| {
+                                    egui::Frame::new()
+                                        .fill(palette.surface)
+                                        .stroke(Stroke::new(1.0, palette.line))
+                                        .corner_radius(10)
+                                        .inner_margin(14)
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            ui.set_min_height((content_height - 28.0).max(0.0));
+                                            match self.view {
+                                                View::Inbox => self.draw_inbox(ui),
+                                                View::Folders => self.draw_folders(ui),
+                                                View::Rules => self.draw_rules(ui),
+                                                View::History => self.draw_history(ui),
+                                                View::Settings => self.draw_settings(ui),
+                                            }
+                                        });
+                                },
+                            );
+                            ui.scope_builder(
+                                egui::UiBuilder::new()
+                                    .max_rect(footer_rect)
+                                    .layout(Layout::top_down(Align::Min)),
+                                |ui| {
+                                    ui.separator();
+                                    ui.add_space(4.0);
+                                    self.draw_footer(ui);
+                                },
+                            );
+                        },
+                    );
+                });
             });
+
+        if let Some(item_id) = self.pending_choose_item.take() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.choose_destination_for(item_id);
+        }
         ctx.request_repaint_after(Duration::from_millis(250));
     }
 }
 
-#[derive(Clone, Copy)]
-struct Palette {
-    dark: bool,
-    bg: Color32,
-    surface: Color32,
-    faint: Color32,
-    selected: Color32,
-    ink: Color32,
-    muted: Color32,
-    line: Color32,
-    accent: Color32,
-    sage: Color32,
-    pale_sage: Color32,
-    amber: Color32,
-    rose: Color32,
-    pale_rose: Color32,
-    blue: Color32,
+fn page_heading(ui: &mut egui::Ui, palette: &Palette, title: &str, subtitle: &str) {
+    ui.label(
+        RichText::new(title)
+            .font(theme::semibold(23.0))
+            .color(palette.ink),
+    );
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new(subtitle)
+            .font(theme::regular(14.0))
+            .color(palette.muted),
+    );
 }
 
-const LIGHT_PALETTE: Palette = Palette {
-    dark: false,
-    bg: Color32::from_rgb(246, 241, 231),
-    surface: Color32::from_rgb(255, 253, 246),
-    faint: Color32::from_rgb(239, 233, 220),
-    selected: Color32::from_rgb(242, 233, 214),
-    ink: Color32::from_rgb(35, 38, 32),
-    muted: Color32::from_rgb(94, 102, 91),
-    line: Color32::from_rgb(217, 209, 190),
-    accent: Color32::from_rgb(179, 84, 46),
-    sage: Color32::from_rgb(78, 122, 88),
-    pale_sage: Color32::from_rgb(231, 238, 227),
-    amber: Color32::from_rgb(154, 107, 31),
-    rose: Color32::from_rgb(166, 75, 63),
-    pale_rose: Color32::from_rgb(247, 232, 224),
-    blue: Color32::from_rgb(74, 107, 124),
-};
-
-const DARK_PALETTE: Palette = Palette {
-    dark: true,
-    bg: Color32::from_rgb(35, 38, 32),
-    surface: Color32::from_rgb(44, 48, 40),
-    faint: Color32::from_rgb(53, 59, 48),
-    selected: Color32::from_rgb(64, 56, 42),
-    ink: Color32::from_rgb(239, 233, 218),
-    muted: Color32::from_rgb(169, 176, 158),
-    line: Color32::from_rgb(74, 81, 66),
-    accent: Color32::from_rgb(217, 138, 95),
-    sage: Color32::from_rgb(168, 195, 160),
-    pale_sage: Color32::from_rgb(51, 64, 47),
-    amber: Color32::from_rgb(217, 174, 95),
-    rose: Color32::from_rgb(224, 138, 123),
-    pale_rose: Color32::from_rgb(74, 46, 40),
-    blue: Color32::from_rgb(147, 184, 201),
-};
-
-fn luminance(color: Color32) -> f32 {
-    (0.2126 * f32::from(color.r()) + 0.7152 * f32::from(color.g()) + 0.0722 * f32::from(color.b()))
-        / 255.0
-}
-
-fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let channel = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
-    Color32::from_rgb(
-        channel(a.r(), b.r()),
-        channel(a.g(), b.g()),
-        channel(a.b(), b.b()),
-    )
-}
-
-fn apply_theme(ctx: &egui::Context, palette: &Palette) {
-    let theme = if palette.dark {
-        egui::Theme::Dark
-    } else {
-        egui::Theme::Light
-    };
-    let mut visuals = if palette.dark {
-        egui::Visuals::dark()
-    } else {
-        egui::Visuals::light()
-    };
-    visuals.override_text_color = Some(palette.ink);
-    visuals.panel_fill = palette.bg;
-    visuals.window_fill = palette.bg;
-    visuals.extreme_bg_color = palette.surface;
-    visuals.faint_bg_color = palette.faint;
-    visuals.selection.bg_fill = palette.selected;
-    visuals.selection.stroke = Stroke::new(1.0, palette.accent);
-    visuals.widgets.noninteractive.bg_fill = palette.surface;
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette.ink);
-    visuals.widgets.inactive.bg_fill = palette.surface;
-    visuals.widgets.inactive.weak_bg_fill = palette.faint;
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, palette.ink);
-    visuals.widgets.hovered.bg_fill = palette.selected;
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, palette.accent);
-    visuals.widgets.active.bg_fill = palette.accent;
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-    visuals.widgets.open.bg_fill = palette.selected;
-    visuals.widgets.open.fg_stroke = Stroke::new(1.0, palette.ink);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(2);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(2);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(2);
-    visuals.widgets.active.corner_radius = CornerRadius::same(2);
-    visuals.widgets.open.corner_radius = CornerRadius::same(2);
-    ctx.set_visuals(visuals);
-    let mut style = ctx.style_of(theme).as_ref().clone();
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.button_padding = Vec2::new(10.0, 5.0);
-    style
-        .text_styles
-        .insert(egui::TextStyle::Body, FontId::proportional(13.5));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Button, FontId::proportional(13.5));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Small, FontId::proportional(11.5));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Heading, FontId::proportional(20.0));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Monospace, FontId::monospace(12.0));
-    ctx.set_style_of(theme, style);
-    ctx.set_theme(theme);
-}
-
-fn section_heading(
+fn settings_row(
     ui: &mut egui::Ui,
     palette: &Palette,
-    number: &str,
     title: &str,
-    subtitle: &str,
+    description: &str,
+    controls: impl FnOnce(&mut egui::Ui),
 ) {
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(number)
-                .monospace()
-                .strong()
-                .color(palette.accent),
-        );
-        ui.label(RichText::new(title).size(19.0).strong().color(palette.ink));
+        let text_width = (ui.available_width() - 244.0).max(160.0);
+        ui.vertical(|ui| {
+            ui.set_max_width(text_width);
+            ui.label(
+                RichText::new(title)
+                    .font(theme::semibold(15.5))
+                    .color(palette.ink),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(description)
+                    .font(theme::regular(13.5))
+                    .color(palette.muted),
+            );
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            controls(ui);
+        });
     });
-    ui.add_space(2.0);
-    ui.label(RichText::new(subtitle).color(palette.muted));
 }
 
-fn button(ui: &mut egui::Ui, label: &str, key: &str, description: &str) -> egui::Response {
-    let response = ui.button(format!("{label}  {key}"));
+fn settings_divider(ui: &mut egui::Ui) {
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(10.0);
+}
+
+fn badge(
+    ui: &mut egui::Ui,
+    fill: Color32,
+    stroke: Color32,
+    text_color: Color32,
+    text: &str,
+) -> Response {
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, stroke))
+        .corner_radius(11)
+        .inner_margin(Margin::symmetric(9, 4))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(text)
+                    .font(theme::medium(12.5))
+                    .color(text_color),
+            );
+        })
+        .response
+}
+
+fn keycap(ui: &mut egui::Ui, palette: &Palette, text: &str) -> Response {
+    egui::Frame::new()
+        .fill(palette.faint)
+        .stroke(Stroke::new(1.0, palette.control_border))
+        .corner_radius(4)
+        .inner_margin(Margin::symmetric(6, 3))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(text)
+                    .font(theme::mono(12.0))
+                    .color(palette.ink),
+            );
+        })
+        .response
+}
+
+fn footer_hint(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    key: &str,
+    label: &str,
+    tooltip: &str,
+) -> Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        keycap(ui, palette, key);
+        ui.label(
+            RichText::new(label)
+                .font(theme::regular(13.0))
+                .color(palette.muted),
+        );
+    })
+    .response
+    .on_hover_text(tooltip)
+}
+
+fn scoped_button_text(label: &str, key: &str) -> String {
+    if key.is_empty() {
+        label.to_owned()
+    } else {
+        format!("{label}   {key}")
+    }
+}
+
+fn plain_button(ui: &mut egui::Ui, label: &str, description: &str) -> Response {
+    let response = ui.add(
+        egui::Button::new(RichText::new(label).font(theme::medium(14.0)))
+            .min_size(Vec2::new(0.0, 34.0)),
+    );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::accesskit::Role::Button,
             true,
-            format!("{label}. {description}. Shortcut: {key}."),
+            format!("{label}. {description}."),
         )
     });
     response.on_hover_text(description)
 }
 
-fn primary_button(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    label: &str,
-    key: &str,
-    description: &str,
-) -> egui::Response {
-    let text_color = if luminance(palette.accent) > 0.6 {
-        Color32::from_rgb(35, 38, 32)
-    } else {
-        Color32::WHITE
-    };
+fn action_button(ui: &mut egui::Ui, label: &str, key: &str, description: &str) -> Response {
+    let text = scoped_button_text(label, key);
     let response = ui.add(
-        egui::Button::new(RichText::new(format!("{label}  {key}")).color(text_color))
-            .fill(palette.accent)
-            .stroke(Stroke::new(1.0, palette.accent)),
+        egui::Button::new(RichText::new(text).font(theme::medium(14.0)))
+            .min_size(Vec2::new(0.0, 36.0)),
     );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
@@ -1895,7 +2144,265 @@ fn primary_button(
             format!("{label}. {description}. Shortcut: {key}."),
         )
     });
-    response.on_hover_text(description)
+    response.on_hover_text(format!("{description} · {key}"))
+}
+
+fn primary_button(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    label: &str,
+    key: &str,
+    description: &str,
+) -> Response {
+    let text = scoped_button_text(label, key);
+    let response = ui
+        .scope(|ui| {
+            let visuals = ui.visuals_mut();
+            let widgets = &mut visuals.widgets;
+            for (widget, fill, stroke) in [
+                (&mut widgets.inactive, palette.accent_fill, 1.0_f32),
+                (&mut widgets.hovered, palette.accent_hover, 1.5),
+                (&mut widgets.active, palette.accent_pressed, 1.5),
+                (&mut widgets.open, palette.accent_fill, 1.5),
+            ] {
+                widget.bg_fill = fill;
+                widget.weak_bg_fill = fill;
+                widget.bg_stroke = Stroke::new(stroke, palette.accent_edge);
+                widget.fg_stroke = Stroke::new(1.0, palette.on_accent);
+            }
+            ui.add(
+                egui::Button::new(RichText::new(text).font(theme::medium(14.5)))
+                    .min_size(Vec2::new(0.0, 36.0)),
+            )
+        })
+        .inner;
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::accesskit::Role::Button,
+            true,
+            format!("{label}. {description}. Shortcut: {key}."),
+        )
+    });
+    if key.is_empty() {
+        response.on_hover_text(description)
+    } else {
+        response.on_hover_text(format!("{description} · {key}"))
+    }
+}
+
+fn trash_button(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    label: &str,
+    key: &str,
+    description: &str,
+) -> Response {
+    let text = scoped_button_text(label, key);
+    let active_text = theme::readable_on(palette.rose);
+    let response = ui
+        .scope(|ui| {
+            let widgets = &mut ui.visuals_mut().widgets;
+            widgets.inactive.weak_bg_fill = palette.surface;
+            widgets.inactive.bg_fill = palette.surface;
+            widgets.inactive.bg_stroke = Stroke::new(1.0, palette.control_border);
+            widgets.inactive.fg_stroke = Stroke::new(1.0, palette.rose);
+            widgets.hovered.weak_bg_fill = palette.pale_rose;
+            widgets.hovered.bg_fill = palette.pale_rose;
+            widgets.hovered.bg_stroke = Stroke::new(1.5, palette.rose);
+            widgets.hovered.fg_stroke = Stroke::new(1.0, palette.rose);
+            widgets.active.weak_bg_fill = palette.rose;
+            widgets.active.bg_fill = palette.rose;
+            widgets.active.bg_stroke = Stroke::new(1.5, palette.rose);
+            widgets.active.fg_stroke = Stroke::new(1.0, active_text);
+            widgets.open.weak_bg_fill = palette.pale_rose;
+            widgets.open.bg_fill = palette.pale_rose;
+            widgets.open.bg_stroke = Stroke::new(1.0, palette.rose);
+            widgets.open.fg_stroke = Stroke::new(1.0, palette.rose);
+            ui.add(
+                egui::Button::new(RichText::new(text).font(theme::medium(14.0)))
+                    .min_size(Vec2::new(0.0, 36.0)),
+            )
+        })
+        .inner;
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::accesskit::Role::Button,
+            true,
+            format!("{label}. {description}. Shortcut: {key}."),
+        )
+    });
+    response.on_hover_text(format!("{description} · {key}"))
+}
+
+fn nav_tab(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    label: &str,
+    selected: bool,
+    hint: &str,
+    accessible: &str,
+) -> Response {
+    let response = ui
+        .scope(|ui| {
+            let widgets = &mut ui.visuals_mut().widgets;
+            if selected {
+                for (widget, fill, stroke) in [
+                    (&mut widgets.inactive, palette.accent_fill, 1.0_f32),
+                    (&mut widgets.hovered, palette.accent_hover, 1.5),
+                    (&mut widgets.active, palette.accent_pressed, 1.5),
+                    (&mut widgets.open, palette.accent_fill, 1.5),
+                ] {
+                    widget.bg_fill = fill;
+                    widget.weak_bg_fill = fill;
+                    widget.bg_stroke = Stroke::new(stroke, palette.accent_edge);
+                    widget.fg_stroke = Stroke::new(1.0, palette.on_accent);
+                }
+            } else {
+                widgets.inactive.bg_fill = palette.faint;
+                widgets.inactive.weak_bg_fill = palette.faint;
+                widgets.inactive.bg_stroke = Stroke::new(1.0, palette.line);
+                widgets.inactive.fg_stroke = Stroke::new(1.0, palette.ink);
+                widgets.hovered.bg_fill = palette.selected;
+                widgets.hovered.weak_bg_fill = palette.selected;
+                widgets.hovered.bg_stroke = Stroke::new(1.5, palette.accent_edge);
+                widgets.hovered.fg_stroke = Stroke::new(1.0, palette.ink);
+                widgets.active.bg_fill = palette.accent_fill;
+                widgets.active.weak_bg_fill = palette.accent_fill;
+                widgets.active.bg_stroke = Stroke::new(1.5, palette.accent_edge);
+                widgets.active.fg_stroke = Stroke::new(1.0, palette.on_accent);
+                widgets.open.bg_fill = palette.selected;
+                widgets.open.weak_bg_fill = palette.selected;
+                widgets.open.bg_stroke = Stroke::new(1.0, palette.accent_edge);
+                widgets.open.fg_stroke = Stroke::new(1.0, palette.ink);
+            }
+            ui.add(
+                egui::Button::new(RichText::new(label).font(theme::medium(14.5)))
+                    .min_size(Vec2::new(0.0, 38.0)),
+            )
+        })
+        .inner;
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::accesskit::Role::Button,
+            true,
+            selected,
+            accessible.to_owned(),
+        )
+    });
+    response.on_hover_text(hint)
+}
+
+fn segment_button(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    label: &str,
+    selected: bool,
+    accessible: &str,
+) -> Response {
+    let response = ui
+        .scope(|ui| {
+            let widgets = &mut ui.visuals_mut().widgets;
+            if selected {
+                for (widget, fill, stroke) in [
+                    (&mut widgets.inactive, palette.accent_fill, 1.0_f32),
+                    (&mut widgets.hovered, palette.accent_hover, 1.5),
+                    (&mut widgets.active, palette.accent_pressed, 1.5),
+                    (&mut widgets.open, palette.accent_fill, 1.5),
+                ] {
+                    widget.bg_fill = fill;
+                    widget.weak_bg_fill = fill;
+                    widget.bg_stroke = Stroke::new(stroke, palette.accent_edge);
+                    widget.fg_stroke = Stroke::new(1.0, palette.on_accent);
+                }
+            } else {
+                widgets.inactive.bg_fill = palette.faint;
+                widgets.inactive.weak_bg_fill = palette.faint;
+                widgets.inactive.bg_stroke = Stroke::new(1.0, palette.control_border);
+                widgets.inactive.fg_stroke = Stroke::new(1.0, palette.ink);
+                widgets.hovered.bg_fill = palette.selected;
+                widgets.hovered.weak_bg_fill = palette.selected;
+                widgets.hovered.bg_stroke = Stroke::new(1.5, palette.accent_edge);
+                widgets.hovered.fg_stroke = Stroke::new(1.0, palette.ink);
+                widgets.active.bg_fill = palette.accent_fill;
+                widgets.active.weak_bg_fill = palette.accent_fill;
+                widgets.active.bg_stroke = Stroke::new(1.5, palette.accent_edge);
+                widgets.active.fg_stroke = Stroke::new(1.0, palette.on_accent);
+                widgets.open.bg_fill = palette.selected;
+                widgets.open.weak_bg_fill = palette.selected;
+                widgets.open.bg_stroke = Stroke::new(1.0, palette.accent_edge);
+                widgets.open.fg_stroke = Stroke::new(1.0, palette.ink);
+            }
+            ui.add(
+                egui::Button::new(RichText::new(label).font(theme::medium(14.0)))
+                    .min_size(Vec2::new(74.0, 36.0)),
+            )
+        })
+        .inner;
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::accesskit::Role::Button,
+            true,
+            selected,
+            accessible.to_owned(),
+        )
+    });
+    response
+}
+
+fn widget_activated(ui: &egui::Ui, response: &Response) -> bool {
+    response.clicked()
+        || (response.has_focus()
+            && ui.input(|input| input.key_pressed(Key::Space) || input.key_pressed(Key::Enter)))
+}
+
+fn switch(ui: &mut egui::Ui, palette: &Palette, on: bool, accessible: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(54.0, 32.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::accesskit::Role::CheckBox,
+            true,
+            on,
+            accessible.to_owned(),
+        )
+    });
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let track = if on {
+            palette.accent_fill
+        } else {
+            palette.faint
+        };
+        painter.rect_filled(rect, CornerRadius::same(16), track);
+        let stroke = if response.has_focus() {
+            Stroke::new(2.5, palette.focus)
+        } else if on {
+            Stroke::new(1.5, palette.accent_edge)
+        } else if response.hovered() {
+            Stroke::new(2.0, palette.accent_edge)
+        } else {
+            Stroke::new(1.0, palette.control_border)
+        };
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(16),
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        let knob_center = if on {
+            egui::pos2(rect.max.x - 16.0, rect.center().y)
+        } else {
+            egui::pos2(rect.min.x + 16.0, rect.center().y)
+        };
+        painter.circle_filled(
+            knob_center,
+            11.0,
+            if on { palette.on_accent } else { palette.ink },
+        );
+    }
+    response
 }
 
 fn filed_message(filed: &FiledFile, target_name: &str) -> String {

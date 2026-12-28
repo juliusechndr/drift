@@ -5,6 +5,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::events::{AppEvent, InstanceCommand};
 use drift_core::AppStatus;
 use global_hotkey::GlobalHotKeyManager;
 use global_hotkey::hotkey::HotKey;
@@ -16,19 +17,9 @@ use interprocess::local_socket::{
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-#[derive(Debug, Clone, Copy)]
-pub enum NativeEvent {
-    Toggle,
-    Show,
-    Hide,
-    TogglePause,
-    ToggleAutostart,
-    Quit,
-}
-
 pub struct NativeRuntime {
-    pub events: Receiver<NativeEvent>,
-    pub sender: Sender<NativeEvent>,
+    pub events: Receiver<AppEvent>,
+    pub sender: Sender<AppEvent>,
     tray: TrayIcon,
     instance_listener: Option<Listener>,
     _hotkey_manager: Option<GlobalHotKeyManager>,
@@ -129,10 +120,13 @@ impl NativeRuntime {
             .name("drift-native-events".to_owned())
             .spawn(move || {
                 while running.load(Ordering::Relaxed) {
-                    while let Ok(mut stream) = listener.accept() {
-                        let mut command = [0];
-                        if stream.read_exact(&mut command).is_ok() && command[0] == b'S' {
-                            let _ = sender.send(NativeEvent::Show);
+                    while let Ok(stream) = listener.accept() {
+                        let mut line = String::new();
+                        let mut limited = stream.take(256);
+                        if limited.read_to_string(&mut line).is_ok()
+                            && let Some(command) = InstanceCommand::decode(&line)
+                        {
+                            let _ = sender.send(command.into());
                             repaint.request_repaint();
                         }
                     }
@@ -140,16 +134,16 @@ impl NativeRuntime {
                         if Some(event.id) == hotkey_id
                             && event.state == global_hotkey::HotKeyState::Pressed
                         {
-                            let _ = sender.send(NativeEvent::Toggle);
+                            let _ = sender.send(AppEvent::Toggle);
                             repaint.request_repaint();
                         }
                     }
                     while let Ok(event) = menus.try_recv() {
                         let event = match event.id().as_ref() {
-                            "open" => Some(NativeEvent::Show),
-                            "toggle-pause" => Some(NativeEvent::TogglePause),
-                            "toggle-autostart" => Some(NativeEvent::ToggleAutostart),
-                            "quit" => Some(NativeEvent::Quit),
+                            "open" => Some(AppEvent::Show),
+                            "toggle-pause" => Some(AppEvent::TogglePause),
+                            "toggle-autostart" => Some(AppEvent::ToggleAutostart),
+                            "quit" => Some(AppEvent::Quit),
                             _ => None,
                         };
                         if let Some(event) = event {
@@ -164,7 +158,7 @@ impl NativeRuntime {
                             ..
                         } = event
                         {
-                            let _ = sender.send(NativeEvent::Toggle);
+                            let _ = sender.send(AppEvent::Toggle);
                             repaint.request_repaint();
                         }
                     }
@@ -212,7 +206,10 @@ impl NativeRuntime {
     }
 }
 
-pub fn acquire_instance(name: &str) -> io::Result<Option<Listener>> {
+pub fn acquire_instance(
+    name: &str,
+    command: Option<&InstanceCommand>,
+) -> io::Result<Option<Listener>> {
     let socket_name = name.to_ns_name::<GenericNamespaced>()?;
     match ListenerOptions::new()
         .name(socket_name)
@@ -223,7 +220,9 @@ pub fn acquire_instance(name: &str) -> io::Result<Option<Listener>> {
         Err(bind_error) => {
             let socket_name = name.to_ns_name::<GenericNamespaced>()?;
             if let Ok(mut stream) = Stream::connect(socket_name) {
-                stream.write_all(b"S")?;
+                if let Some(command) = command {
+                    stream.write_all(command.encode().as_bytes())?;
+                }
                 Ok(None)
             } else {
                 Err(bind_error)
