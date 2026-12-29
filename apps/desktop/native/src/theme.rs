@@ -104,8 +104,6 @@ pub struct Palette {
     pub line: Color32,
     /// Boundaries of interactive controls (≥ 3:1 against surfaces).
     pub control_border: Color32,
-    /// Raw resolved accent (system accent or Drift brand), for swatches/fills.
-    pub accent: Color32,
     /// Solid primary/active control fill.
     pub accent_fill: Color32,
     pub accent_hover: Color32,
@@ -160,7 +158,6 @@ pub fn palette(dark: bool, accent: Option<(u8, u8, u8)>) -> Palette {
         muted: base.muted,
         line: base.line,
         control_border: base.control_border,
-        accent: raw_accent,
         accent_fill,
         accent_hover,
         accent_pressed,
@@ -524,10 +521,6 @@ mod tests {
     fn accent_text_is_derived_from_desktop_colors_not_raw_washes() {
         let raw_blue = Color32::from_rgb(0, 120, 215);
         let light = palette(false, Some((0, 120, 215)));
-        assert_eq!(
-            light.accent, raw_blue,
-            "the raw accent is kept for swatches"
-        );
         assert_eq!(light.on_accent, Color32::WHITE);
         assert!(contrast_ratio(light.on_accent, light.accent_fill) >= 4.5);
         assert_ne!(light.accent_text, raw_blue);
@@ -542,9 +535,15 @@ mod tests {
     #[test]
     fn brand_accent_is_used_when_no_desktop_accent_is_given() {
         let light = palette(false, None);
-        assert_eq!(light.accent, Color32::from_rgb(179, 84, 46));
+        assert_eq!(
+            light.accent_fill,
+            palette(false, Some((179, 84, 46))).accent_fill
+        );
         let dark = palette(true, None);
-        assert_eq!(dark.accent, Color32::from_rgb(217, 138, 95));
+        assert_eq!(
+            dark.accent_fill,
+            palette(true, Some((217, 138, 95))).accent_fill
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use drift_core::{
@@ -17,6 +17,7 @@ use crate::events::{AppEvent, NotifyAction, NotifyActionKind};
 use crate::notify::{self, NotificationStatus, Toast};
 use crate::theme::{self, Palette};
 use crate::tray::NativeRuntime;
+use crate::updates::{self, UpdateState};
 
 type AccentRgb = (u8, u8, u8);
 
@@ -75,6 +76,9 @@ pub struct DriftApp {
     was_visible: bool,
     pending_refocus: bool,
     quit_requested: bool,
+    update_state: UpdateState,
+    update_tx: Sender<UpdateState>,
+    update_rx: Receiver<UpdateState>,
 }
 
 impl DriftApp {
@@ -91,6 +95,7 @@ impl DriftApp {
         let initial_status = backend.status();
         native.set_paused(initial_status.paused);
         native.set_status(&initial_status);
+        let (update_tx, update_rx) = mpsc::channel();
         let mut app = Self {
             status: initial_status,
             palette: theme::palette(false, None),
@@ -121,6 +126,9 @@ impl DriftApp {
             was_visible: show_at_start,
             pending_refocus: false,
             quit_requested: false,
+            update_state: UpdateState::Idle,
+            update_tx,
+            update_rx,
         };
         app.refresh_all();
         if !show_at_start
@@ -931,19 +939,13 @@ impl DriftApp {
         if self.inbox.is_empty() {
             let (title, body) = if self.folders.is_empty() {
                 (
-                    "Start with a folder",
-                    "Choose a folder such as Downloads. New files will appear here.",
+                    "No folders yet",
+                    "Add a folder to start watching for new files.",
                 )
             } else if self.folders.iter().all(|folder| folder.missing) {
-                (
-                    "Folder not found",
-                    "A watched folder is unavailable. Open Folders to review it.",
-                )
+                ("Folder not found", "Check your watched folders.")
             } else {
-                (
-                    "Inbox is clear",
-                    "New files in watched folders will appear here when they are ready.",
-                )
+                ("Inbox is clear", "New files will appear here.")
             };
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -962,12 +964,6 @@ impl DriftApp {
                     );
                     ui.add_space(16.0);
                     if self.folders.is_empty() {
-                        ui.label(
-                            RichText::new("1. Add a folder.   2. New files appear here.")
-                                .font(theme::mono(13.0))
-                                .color(palette.muted),
-                        );
-                        ui.add_space(12.0);
                         if primary_button(
                             ui,
                             &palette,
@@ -979,30 +975,10 @@ impl DriftApp {
                         {
                             self.add_folder();
                         }
-                    } else if self.folders.iter().all(|folder| folder.missing) {
-                        ui.label(
-                            RichText::new("1. Open Folders.   2. Check the folder path.")
-                                .font(theme::mono(13.0))
-                                .color(palette.muted),
-                        );
-                        ui.add_space(12.0);
-                        if plain_button(ui, "Open Folders", "Review watched folders").clicked() {
-                            self.set_view(View::Folders);
-                        }
-                    } else {
-                        ui.label(
-                            RichText::new(format!(
-                                "Watching {} {}",
-                                self.folders.len(),
-                                if self.folders.len() == 1 {
-                                    "folder"
-                                } else {
-                                    "folders"
-                                }
-                            ))
-                            .font(theme::mono(13.0))
-                            .color(palette.muted),
-                        );
+                    } else if self.folders.iter().all(|folder| folder.missing)
+                        && plain_button(ui, "Open Folders", "Review watched folders").clicked()
+                    {
+                        self.set_view(View::Folders);
                     }
                 });
             return;
@@ -1259,12 +1235,7 @@ impl DriftApp {
         let palette = self.palette;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                page_heading(
-                    ui,
-                    &palette,
-                    "Watched folders",
-                    "Only new arrivals are collected; existing files are left alone.",
-                );
+                page_heading(ui, &palette, "Watched folders", "");
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if primary_button(
@@ -1289,7 +1260,7 @@ impl DriftApp {
             .show(ui, |ui| {
                 if self.folders.is_empty() {
                     ui.label(
-                        RichText::new("No folders yet. Add one to start collecting new files.")
+                        RichText::new("No folders yet.")
                             .font(theme::regular(14.5))
                             .color(palette.muted),
                     );
@@ -1355,12 +1326,7 @@ impl DriftApp {
         let palette = self.palette;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                page_heading(
-                    ui,
-                    &palette,
-                    "Rules",
-                    "Highest priority wins; ties go to the rule listed first.",
-                );
+                page_heading(ui, &palette, "Rules", "");
                 ui.add_space(2.0);
                 ui.label(
                     RichText::new(self.rules.path.as_str())
@@ -1418,11 +1384,9 @@ impl DriftApp {
                 }
                 if self.rules.rules.is_empty() {
                     ui.label(
-                        RichText::new(
-                            "No rules yet. Add a [[rules]] entry to rules.toml and save the file.",
-                        )
-                        .font(theme::regular(14.5))
-                        .color(palette.muted),
+                        RichText::new("No rules in rules.toml.")
+                            .font(theme::regular(14.5))
+                            .color(palette.muted),
                     );
                     return;
                 }
@@ -1473,12 +1437,7 @@ impl DriftApp {
 
     fn draw_history(&mut self, ui: &mut egui::Ui) {
         let palette = self.palette;
-        page_heading(
-            ui,
-            &palette,
-            "History",
-            "Recent moves and trashes. Undo restores files when possible.",
-        );
+        page_heading(ui, &palette, "History", "");
         ui.add_space(12.0);
         let scroll_height = ui.available_height().max(100.0);
         egui::ScrollArea::vertical()
@@ -1539,9 +1498,23 @@ impl DriftApp {
             });
     }
 
+    fn start_update_check(&mut self) {
+        self.update_state = UpdateState::Checking;
+        let tx = self.update_tx.clone();
+        let result = std::thread::Builder::new()
+            .name("drift-update-check".to_owned())
+            .spawn(move || {
+                let _ = tx.send(updates::check_latest());
+            });
+        if let Err(error) = result {
+            self.update_state =
+                UpdateState::Failed(format!("could not start update check: {error}"));
+        }
+    }
+
     fn draw_settings(&mut self, ui: &mut egui::Ui) {
         let palette = self.palette;
-        page_heading(ui, &palette, "Settings", "Preferences apply right away.");
+        page_heading(ui, &palette, "Settings", "");
         ui.add_space(12.0);
 
         let scroll_height = ui.available_height().max(100.0);
@@ -1550,126 +1523,85 @@ impl DriftApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 // Appearance: System follows the OS; Light/Dark are explicit overrides.
-                settings_row(
-                    ui,
-                    &palette,
-                    "Appearance",
-                    "Follow your system, or choose Light or Dark.",
-                    |ui| {
-                        let current = self.backend.theme();
-                        // Added Dark-first so the row reads System | Light | Dark.
-                        for (label, value, desc) in [
-                            ("Dark", Some(ThemeMode::Dark), "Always use the dark appearance."),
-                            ("Light", Some(ThemeMode::Light), "Always use the light appearance."),
-                            (
-                                "System",
-                                None,
-                                "Follow your operating system light or dark appearance.",
-                            ),
-                        ] {
-                            let selected = current == value;
-                            let access = format!("Appearance: {label}. {desc}");
-                            if segment_button(ui, &palette, label, selected, &access)
-                                .on_hover_text(desc)
-                                .clicked()
-                                && let Err(error) = self.backend.set_theme(value)
-                            {
-                                self.set_error(error);
-                            }
+                settings_row(ui, &palette, "Appearance", |ui| {
+                    let current = self.backend.theme();
+                    // Added Dark-first so the row reads System | Light | Dark.
+                    for (label, value, desc) in [
+                        (
+                            "Dark",
+                            Some(ThemeMode::Dark),
+                            "Always use the dark appearance.",
+                        ),
+                        (
+                            "Light",
+                            Some(ThemeMode::Light),
+                            "Always use the light appearance.",
+                        ),
+                        (
+                            "System",
+                            None,
+                            "Follow your operating system light or dark appearance.",
+                        ),
+                    ] {
+                        let selected = current == value;
+                        let access = format!("Appearance: {label}. {desc}");
+                        if segment_button(ui, &palette, label, selected, &access)
+                            .on_hover_text(desc)
+                            .clicked()
+                            && let Err(error) = self.backend.set_theme(value)
+                        {
+                            self.set_error(error);
                         }
-                    },
-                );
+                    }
+                });
                 settings_divider(ui);
 
                 // Accent color.
                 let system_accent = self.backend.system_accent();
-                let accent_description = if system_accent {
-                    "Follow your desktop accent color."
-                } else {
-                    "Use Drift's accent color."
-                };
-                settings_row(
-                    ui,
-                    &palette,
-                    "Accent color",
-                    accent_description,
-                    |ui| {
-                        let access = format!(
-                            "System accent. Currently {}.",
-                            if system_accent { "on" } else { "off" }
-                        );
-                        let response = switch(ui, &palette, system_accent, &access).on_hover_text(
-                            if system_accent {
-                                "Use Drift's accent instead"
-                            } else {
-                                "Use your desktop accent color"
-                            },
-                        );
-                        if widget_activated(ui, &response)
-                            && let Err(error) = self.backend.set_system_accent(!system_accent)
-                        {
-                            self.set_error(error);
-                        }
-                        ui.label(
-                            RichText::new(format!(
-                                "#{:02X}{:02X}{:02X}",
-                                palette.accent.r(),
-                                palette.accent.g(),
-                                palette.accent.b()
-                            ))
-                            .font(theme::mono(13.0))
-                            .color(palette.muted),
-                        )
-                        .on_hover_text("Current accent color");
-                        let (rect, _) =
-                            ui.allocate_exact_size(Vec2::new(20.0, 20.0), Sense::hover());
-                        ui.painter().rect_filled(
-                            rect,
-                            CornerRadius::same(5),
-                            palette.accent,
-                        );
-                        ui.painter().rect_stroke(
-                            rect,
-                            CornerRadius::same(5),
-                            Stroke::new(1.0, palette.control_border),
-                            egui::StrokeKind::Inside,
-                        );
-                    },
-                );
+                settings_row(ui, &palette, "Accent color", |ui| {
+                    let access = format!(
+                        "System accent. Currently {}.",
+                        if system_accent { "on" } else { "off" }
+                    );
+                    let response = switch(ui, &palette, system_accent, &access).on_hover_text(
+                        if system_accent {
+                            "Use Drift's accent instead"
+                        } else {
+                            "Use your desktop accent color"
+                        },
+                    );
+                    if widget_activated(ui, &response)
+                        && let Err(error) = self.backend.set_system_accent(!system_accent)
+                    {
+                        self.set_error(error);
+                    }
+                });
                 settings_divider(ui);
 
                 // Notifications.
-                settings_row(
-                    ui,
-                    &palette,
-                    "Notifications",
-                    "Show desktop alerts with file actions when new files arrive while Drift is in the background.",
-                    |ui| {
-                        let enabled = self.backend.notifications();
-                        let access = format!(
-                            "Notifications. Currently {}.",
-                            if enabled { "on" } else { "off" }
-                        );
-                        let response =
-                            switch(ui, &palette, enabled, &access).on_hover_text(if enabled {
-                                "Stay silent when new files arrive"
-                            } else {
-                                "Notify me when new files arrive"
-                            });
-                        if widget_activated(ui, &response)
-                            && let Err(error) = self.backend.set_notifications(!enabled)
-                        {
-                            self.set_error(error);
-                        }
-                    },
-                );
+                settings_row(ui, &palette, "Notifications", |ui| {
+                    let enabled = self.backend.notifications();
+                    let access = format!(
+                        "Notifications. Currently {}.",
+                        if enabled { "on" } else { "off" }
+                    );
+                    let response =
+                        switch(ui, &palette, enabled, &access).on_hover_text(if enabled {
+                            "Stay silent when new files arrive"
+                        } else {
+                            "Notify me when new files arrive"
+                        });
+                    if widget_activated(ui, &response)
+                        && let Err(error) = self.backend.set_notifications(!enabled)
+                    {
+                        self.set_error(error);
+                    }
+                });
                 ui.add_space(8.0);
                 if !self.notification_status.available {
-                    let message = self
-                        .notification_status
-                        .message
-                        .clone()
-                        .unwrap_or_else(|| "Desktop notifications are blocked by the operating system.".to_owned());
+                    let message = self.notification_status.message.clone().unwrap_or_else(|| {
+                        "Desktop notifications are blocked by the operating system.".to_owned()
+                    });
                     egui::Frame::new()
                         .fill(palette.pale_amber)
                         .stroke(Stroke::new(1.5, palette.amber))
@@ -1684,7 +1616,7 @@ impl DriftApp {
                                 );
                                 if plain_button(
                                     ui,
-                                    "Open notification settings",
+                                    "Notification settings",
                                     "Open your operating system's notification settings",
                                 )
                                 .clicked()
@@ -1696,18 +1628,14 @@ impl DriftApp {
                         });
                 } else {
                     ui.horizontal_wrapped(|ui| {
-                        if plain_button(
-                            ui,
-                            "Send test notification",
-                            "Show a sample notification using Drift's notification pipeline",
-                        )
-                        .clicked()
+                        if plain_button(ui, "Test notification", "Show a sample notification")
+                            .clicked()
                         {
                             notify::show(notify::test_toast(), self.native.sender.clone());
                         }
                         if plain_button(
                             ui,
-                            "Open notification settings",
+                            "Notification settings",
                             "Open your operating system's notification settings",
                         )
                         .clicked()
@@ -1715,95 +1643,181 @@ impl DriftApp {
                         {
                             self.set_error(error);
                         }
-                        ui.label(
-                            RichText::new(
-                                "No alert? Make sure notifications are allowed for Drift.",
-                            )
-                            .font(theme::regular(13.0))
-                            .color(palette.muted),
-                        );
                     });
                 }
                 settings_divider(ui);
 
                 // Startup.
-                settings_row(
-                    ui,
-                    &palette,
-                    "Launch at login",
-                    "Start Drift quietly in the tray when you sign in.",
-                    |ui| {
-                        let enabled = self.status.autostart_enabled;
-                        let access = format!(
-                            "Launch at login. Currently {}.",
-                            if enabled { "on" } else { "off" }
-                        );
-                        let response =
-                            switch(ui, &palette, enabled, &access).on_hover_text(if enabled {
-                                "Turn off launching Drift when you sign in"
-                            } else {
-                                "Launch Drift when you sign in"
-                            });
-                        if widget_activated(ui, &response) {
-                            if let Err(error) = self.backend.set_autostart(!enabled) {
-                                self.set_error(error);
-                            } else {
-                                self.native.set_autostart(!enabled);
-                                self.refresh_all();
-                            }
+                settings_row(ui, &palette, "Launch at login", |ui| {
+                    let enabled = self.status.autostart_enabled;
+                    let access = format!(
+                        "Launch at login. Currently {}.",
+                        if enabled { "on" } else { "off" }
+                    );
+                    let response =
+                        switch(ui, &palette, enabled, &access).on_hover_text(if enabled {
+                            "Turn off launching Drift when you sign in"
+                        } else {
+                            "Launch Drift when you sign in"
+                        });
+                    if widget_activated(ui, &response) {
+                        if let Err(error) = self.backend.set_autostart(!enabled) {
+                            self.set_error(error);
+                        } else {
+                            self.native.set_autostart(!enabled);
+                            self.refresh_all();
                         }
-                    },
-                );
+                    }
+                });
                 settings_divider(ui);
 
                 // Watching.
-                settings_row(
-                    ui,
-                    &palette,
-                    "Watching",
-                    if self.status.paused {
-                        "Paused — new files are not analyzed until you resume."
+                settings_row(ui, &palette, "Watching", |ui| {
+                    let pause_label = if self.status.paused {
+                        "Resume"
                     } else {
-                        "New files in watched folders appear in the Inbox."
-                    },
-                    |ui| {
-                        let pause_label = if self.status.paused {
-                            "Resume"
+                        "Pause"
+                    };
+                    if plain_button(
+                        ui,
+                        pause_label,
+                        if self.status.paused {
+                            "Resume watching folders"
                         } else {
-                            "Pause"
-                        };
-                        if plain_button(
-                            ui,
-                            pause_label,
-                            if self.status.paused {
-                                "Resume watching folders"
-                            } else {
-                                "Pause watching folders"
-                            },
-                        )
-                        .clicked()
-                        {
-                            let _ = self.native.sender.send(AppEvent::TogglePause);
-                        }
-                    },
-                );
+                            "Pause watching folders"
+                        },
+                    )
+                    .clicked()
+                    {
+                        let _ = self.native.sender.send(AppEvent::TogglePause);
+                    }
+                });
                 settings_divider(ui);
 
                 // Shortcut (display-only: editable in settings.json, applied on restart).
-                settings_row(
-                    ui,
-                    &palette,
-                    "Global shortcut",
-                    "Edit the hotkey in settings.json, then restart Drift.",
-                    |ui| {
+                settings_row(ui, &palette, "Global shortcut", |ui| {
+                    ui.label(
+                        RichText::new(&self.status.hotkey_label)
+                            .font(theme::mono(13.5))
+                            .color(palette.ink),
+                    )
+                    .on_hover_text("Shortcut that shows or hides Drift");
+                });
+                settings_divider(ui);
+
+                // About.
+                let update_state = self.update_state.clone();
+                let mut check_for_update = false;
+                let mut open_url: Option<String> = None;
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
                         ui.label(
-                            RichText::new(&self.status.hotkey_label)
-                                .font(theme::mono(13.5))
+                            RichText::new("About")
+                                .font(theme::semibold(15.5))
                                 .color(palette.ink),
-                        )
-                        .on_hover_text("Shortcut that shows or hides Drift");
-                    },
-                );
+                        );
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.label(
+                                RichText::new(format!("Drift {}", updates::CURRENT_VERSION))
+                                    .font(theme::regular(13.5))
+                                    .color(palette.muted),
+                            );
+                            ui.label(
+                                RichText::new("·")
+                                    .font(theme::regular(13.5))
+                                    .color(palette.muted),
+                            );
+                            let author = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(updates::AUTHOR)
+                                            .font(theme::regular(13.5))
+                                            .color(palette.accent_text)
+                                            .underline(),
+                                    )
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_text("Open GitHub profile");
+                            if author.clicked() {
+                                open_url = Some(updates::AUTHOR_URL.to_owned());
+                            }
+                        });
+                    });
+                    ui.with_layout(
+                        Layout::right_to_left(Align::Center),
+                        |ui| match &update_state {
+                            UpdateState::Idle => {
+                                if plain_button(
+                                    ui,
+                                    "Check for updates",
+                                    "Check GitHub for the latest release",
+                                )
+                                .clicked()
+                                {
+                                    check_for_update = true;
+                                }
+                            }
+                            UpdateState::Checking => {
+                                ui.label(
+                                    RichText::new("Checking…")
+                                        .font(theme::regular(13.5))
+                                        .color(palette.muted),
+                                );
+                            }
+                            UpdateState::UpToDate => {
+                                if plain_button(ui, "Check for updates", "Check GitHub again")
+                                    .clicked()
+                                {
+                                    check_for_update = true;
+                                }
+                                ui.label(
+                                    RichText::new("Up to date")
+                                        .font(theme::regular(13.5))
+                                        .color(palette.sage),
+                                );
+                            }
+                            UpdateState::Available { version, url } => {
+                                if primary_button(
+                                    ui,
+                                    &palette,
+                                    "View release",
+                                    "",
+                                    "Open the latest release on GitHub",
+                                )
+                                .clicked()
+                                {
+                                    open_url = Some(url.clone());
+                                }
+                                ui.label(
+                                    RichText::new(format!("Update {version} available"))
+                                        .font(theme::regular(13.5))
+                                        .color(palette.accent_text),
+                                );
+                            }
+                            UpdateState::Failed(error) => {
+                                if plain_button(ui, "Try again", "Check GitHub for updates again")
+                                    .clicked()
+                                {
+                                    check_for_update = true;
+                                }
+                                ui.label(
+                                    RichText::new("Couldn't check updates")
+                                        .font(theme::regular(13.5))
+                                        .color(palette.muted),
+                                )
+                                .on_hover_text(error.as_str());
+                            }
+                        },
+                    );
+                });
+                if check_for_update {
+                    self.start_update_check();
+                }
+                if let Some(url) = open_url {
+                    let _ = opener::open(&url);
+                }
             });
     }
 
@@ -1834,6 +1848,9 @@ impl eframe::App for DriftApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(change) = self.changes.try_recv() {
             self.refresh_changed(change, ctx);
+        }
+        while let Ok(state) = self.update_rx.try_recv() {
+            self.update_state = state;
         }
         for action in std::mem::take(&mut self.pending_actions) {
             self.handle_notify_action(ctx, action);
@@ -2007,37 +2024,28 @@ fn page_heading(ui: &mut egui::Ui, palette: &Palette, title: &str, subtitle: &st
             .font(theme::semibold(23.0))
             .color(palette.ink),
     );
-    ui.add_space(2.0);
-    ui.label(
-        RichText::new(subtitle)
-            .font(theme::regular(14.0))
-            .color(palette.muted),
-    );
+    if !subtitle.is_empty() {
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(subtitle)
+                .font(theme::regular(14.0))
+                .color(palette.muted),
+        );
+    }
 }
 
 fn settings_row(
     ui: &mut egui::Ui,
     palette: &Palette,
     title: &str,
-    description: &str,
     controls: impl FnOnce(&mut egui::Ui),
 ) {
     ui.horizontal(|ui| {
-        let text_width = (ui.available_width() - 244.0).max(160.0);
-        ui.vertical(|ui| {
-            ui.set_max_width(text_width);
-            ui.label(
-                RichText::new(title)
-                    .font(theme::semibold(15.5))
-                    .color(palette.ink),
-            );
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new(description)
-                    .font(theme::regular(13.5))
-                    .color(palette.muted),
-            );
-        });
+        ui.label(
+            RichText::new(title)
+                .font(theme::semibold(15.0))
+                .color(palette.ink),
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             controls(ui);
         });
@@ -2045,9 +2053,9 @@ fn settings_row(
 }
 
 fn settings_divider(ui: &mut egui::Ui) {
-    ui.add_space(10.0);
+    ui.add_space(6.0);
     ui.separator();
-    ui.add_space(10.0);
+    ui.add_space(6.0);
 }
 
 fn badge(

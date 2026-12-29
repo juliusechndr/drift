@@ -2,6 +2,17 @@
 
 All notable changes to Drift are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-12-29
+
+### Added
+
+- **About**: Settings now shows Drift's version and a link to `juliusechndr`, plus a manual **Check for updates** button backed by GitHub Releases.
+- **Windows icon**: embedded the application icon into the executable so taskbar, Alt-Tab, Start Menu, and notification shortcuts display it correctly.
+
+### Changed
+
+- **Simpler UI**: trimmed verbose descriptions across Settings and page headers, and removed the accent color swatch and hex code.
+
 ## [0.1.0] — 2026-12-22
 
 First complete M0–M4 build of the tray app.

@@ -21,14 +21,21 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 interprocess = "2.4"
 opener = { version = "0.9", features = ["reveal"] }
 rfd = "0.18"
+semver = "1"
+serde.workspace = true
+serde_json.workspace = true
 muda = "0.22"
 tray-icon = "0.28"
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 [target.'cfg(not(windows))'.dependencies]
 notify-rust = "4"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

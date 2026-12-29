@@ -8,6 +8,7 @@ mod notify;
 mod theme;
 mod tray;
 mod ui;
+mod updates;
 
 use std::sync::mpsc;
 use std::{
@@ -116,7 +117,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Window/taskbar icon: the same artwork as the tray and bundle icons.
 fn window_icon() -> Option<std::sync::Arc<egui::IconData>> {
-    let bytes = include_bytes!("../icons/icon64.png");
+    let bytes = include_bytes!("../icons/icon.png");
     let image = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?
