@@ -36,11 +36,12 @@ visual Rules editor.
 - [x] Service tests: suggestions update after create/edit/reorder/toggle/delete; learned rule; legacy import
 - [x] UI verification with headless screenshots (Rules list, empty/new editor, filled editor, advanced/preview)
 - [x] `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`
-- [ ] CI on all platforms and release prep
+- [x] CI on all platforms and release prep
 
 ## Progress log
 
 - Created plan document and implemented SQLite rules storage, core rule/draft validation and legacy import, service commands and engine recompilation/migration.
 - Replaced the desktop Rules view with rule cards, inline delete confirmation, and a full visual rule editor with advanced options, inline validation, and live preview/matched Inbox count.
 - Updated backend/UI paths, removed `rules.toml` watcher/hot reload and starter-file creation, added core/store/service tests, captured Rules UI screenshots, and updated README/CHANGELOG/developer docs.
-- Workspace version set to 0.2.0. Local format, clippy (`-D warnings`), and full workspace tests pass. Pending CI/release decision.
+- Workspace version set to 0.2.0. Local format, clippy (`-D warnings`), and full workspace tests pass.
+- Released v0.2.0: tag pushed, all three OS test/bundle jobs passed, and GitHub Release assets were published (Windows installer, macOS DMG, Linux deb/AppImage/tar.gz).
