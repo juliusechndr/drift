@@ -22,6 +22,7 @@ pub const MAX_TOAST_BUTTONS: usize = 5;
 /// Windows distributes buttons across a narrow toast; five labels wrap in the
 /// middle of words. The four core Inbox decisions stay inline, while Open,
 /// Reveal and review remain available from the rest of the pipeline.
+#[cfg(windows)]
 pub const WINDOWS_TOAST_BUTTONS: usize = 4;
 /// Up to this many arrivals in one burst get individual actionable toasts.
 pub const INDIVIDUAL_TOAST_LIMIT: usize = 3;

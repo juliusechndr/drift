@@ -91,6 +91,7 @@ impl NotifyAction {
 }
 
 /// Builds the custom-scheme URI handed to Windows toast buttons and body clicks.
+#[cfg(any(windows, test))]
 pub fn action_uri(action: NotifyAction, scheme: &str) -> String {
     format!("{scheme}://{}/{}", action.kind.as_str(), action.id)
 }
