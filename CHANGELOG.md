@@ -2,6 +2,12 @@
 
 All notable changes to Drift are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-29
+
+### Fixed
+
+- Windows titlebar and taskbar icon: load both icon sizes directly from the embedded executable resource after window creation, and stop eframe from replacing them with its default icon.
+
 ## [0.1.1] - 2026-12-29
 
 ### Added

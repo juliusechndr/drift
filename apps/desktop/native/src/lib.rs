@@ -84,15 +84,22 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         NativeRuntime::create(&settings.hotkey, settings.paused, false, instance_listener);
     let (change_tx, change_rx) = mpsc::channel();
     let backend = Backend::start(&paths, hotkey_registered, wayland_session(), change_tx)?;
-    let mut viewport = egui::ViewportBuilder::default()
+    let viewport = egui::ViewportBuilder::default()
         .with_title("Drift")
         .with_inner_size([900.0, 660.0])
         .with_min_inner_size([700.0, 520.0])
         .with_decorations(true)
         .with_visible(show_at_start);
-    if let Some(icon) = window_icon() {
-        viewport = viewport.with_icon(icon);
-    }
+    // On Windows the titlebar and taskbar icons come from the embedded
+    // executable resource (set in `set_windows_icons`). Passing an empty icon
+    // stops eframe from installing its default egui icon over them.
+    #[cfg(windows)]
+    let viewport = viewport.with_icon(egui::IconData::default());
+    #[cfg(not(windows))]
+    let viewport = match window_icon() {
+        Some(icon) => viewport.with_icon(icon),
+        None => viewport,
+    };
     let options = eframe::NativeOptions {
         viewport,
         ..Default::default()
@@ -102,6 +109,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         "Drift",
         options,
         Box::new(move |creation| {
+            #[cfg(windows)]
+            set_windows_icons(creation);
             Ok(Box::new(DriftApp::new(
                 backend,
                 change_rx,
@@ -115,7 +124,67 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn set_windows_icons(creation: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LR_DEFAULTSIZE,
+        LoadImageW, SM_CXSMICON, SM_CYSMICON, SendMessageW, WM_SETICON,
+    };
+    use windows::core::PCWSTR;
+
+    let Ok(handle) = creation.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
+    let Ok(module) = (unsafe { GetModuleHandleW(None) }) else {
+        return;
+    };
+    let module = HINSTANCE(module.0);
+    // MAKEINTRESOURCEW(1): resource id 1 is the icon embedded by build.rs.
+    let resource = PCWSTR::from_raw(std::ptr::without_provenance::<u16>(1));
+
+    let big = unsafe { LoadImageW(Some(module), resource, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE) };
+    let small_width = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    let small_height = unsafe { GetSystemMetrics(SM_CYSMICON) };
+    let small = unsafe {
+        LoadImageW(
+            Some(module),
+            resource,
+            IMAGE_ICON,
+            small_width,
+            small_height,
+            LR_DEFAULTCOLOR,
+        )
+    };
+
+    unsafe {
+        if let Ok(icon) = big {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(icon.0 as isize)),
+            );
+        }
+        if let Ok(icon) = small {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(icon.0 as isize)),
+            );
+        }
+    }
+}
+
 /// Window/taskbar icon: the same artwork as the tray and bundle icons.
+#[cfg(not(windows))]
 fn window_icon() -> Option<std::sync::Arc<egui::IconData>> {
     let bytes = include_bytes!("../icons/icon.png");
     let image = image::ImageReader::new(std::io::Cursor::new(bytes))
