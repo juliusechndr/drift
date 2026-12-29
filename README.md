@@ -23,7 +23,7 @@ Installers are produced by the release workflow when a version tag (`v*`) is pus
 | Platform | Files | Notes |
 | -------- | ----- | ----- |
 | Windows 10/11 | Drift NSIS `.exe` installer | Native Rust/egui app; no WebView2 runtime required. |
-| macOS 10.15+ | `Drift_*.dmg` | Built for the runner's architecture. Not signed or notarized: the first launch needs **right-click → Open** (or System Settings → Privacy & Security → Open Anyway). Tray-only: no Dock icon. |
+| macOS 10.15+ | `Drift_*.dmg` | Intel x64 build (runs on Apple Silicon via Rosetta 2). Not signed or notarized: the first launch needs **right-click → Open** (or System Settings → Privacy & Security → Open Anyway). Tray-only: no Dock icon. |
 | Linux x86_64 | `.deb`, `.AppImage`, or Pacman archive | `.deb` for Debian/Ubuntu; AppImage for other distributions. |
 
 > Builds are unsigned. Windows may show a SmartScreen warning ("More info → Run anyway"); macOS Gatekeeper needs the right-click → Open step above. Verify you downloaded installers from this repository's Releases page.

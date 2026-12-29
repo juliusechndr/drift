@@ -80,7 +80,9 @@ jobs:
             paths: |
               target/release/bundle/*.exe
           - label: macos
-            os: macos-latest
+            # Intel runners avoid the congested arm64 queue; the resulting x64
+            # DMG also runs on Apple Silicon through Rosetta 2.
+            os: macos-15-intel
             artifact: drift-macos
             paths: |
               target/release/bundle/*.dmg
