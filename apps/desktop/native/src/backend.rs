@@ -1,11 +1,10 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, PoisonError};
 
 use auto_launch::AutoLaunchBuilder;
 use drift_core::{
-    AppStatus, FiledFile, HistoryEntry, InboxItem, RulesState, STARTER_RULES_TOML, Settings,
+    AppStatus, FiledFile, HistoryEntry, InboxItem, Rule, RuleDraft, RulesState, Settings,
     ThemeMode, TrashedFile, WatchedFolder, format_hotkey,
 };
 use drift_platform::{Paths, SettingsStore};
@@ -17,7 +16,6 @@ pub struct Backend {
     settings_store: SettingsStore,
     settings: Mutex<Settings>,
     autolaunch: auto_launch::AutoLaunch,
-    pub rules_file: PathBuf,
     hotkey_registered: bool,
     wayland: bool,
     autostart_enabled: bool,
@@ -34,8 +32,7 @@ impl Backend {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let settings_store = SettingsStore::new(paths.settings_file());
         let settings = settings_store.load();
-        let rules_file = paths.rules_file();
-        ensure_starter_rules(&rules_file)?;
+        let legacy_rules_file = paths.rules_file();
         let store = Store::open(&paths.database_file())?;
 
         let callback = move |change: Change| {
@@ -44,7 +41,7 @@ impl Backend {
         let library = Library::spawn(
             store,
             ServiceConfig::default(),
-            &rules_file,
+            &legacy_rules_file,
             settings.paused,
             callback,
         )?;
@@ -63,7 +60,6 @@ impl Backend {
             settings_store,
             settings: Mutex::new(settings),
             autolaunch,
-            rules_file,
             hotkey_registered,
             wayland,
             autostart_enabled,
@@ -124,9 +120,33 @@ impl Backend {
             .map_err(|error| error.to_string())
     }
 
-    pub fn reload_rules(&self) -> Result<(), String> {
+    pub fn create_rule(&self, draft: RuleDraft) -> Result<Rule, String> {
         self.library
-            .reload_rules()
+            .create_rule(draft)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn update_rule(&self, id: i64, draft: RuleDraft) -> Result<Rule, String> {
+        self.library
+            .update_rule(id, draft)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn delete_rule(&self, id: i64) -> Result<(), String> {
+        self.library
+            .delete_rule(id)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn move_rule(&self, id: i64, direction: i32) -> Result<(), String> {
+        self.library
+            .move_rule(id, direction)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn set_rule_enabled(&self, id: i64, enabled: bool) -> Result<(), String> {
+        self.library
+            .set_rule_enabled(id, enabled)
             .map_err(|error| error.to_string())
     }
 
@@ -261,44 +281,6 @@ impl Backend {
 
     pub fn reveal_path(&self, path: &str) -> Result<(), String> {
         opener::reveal(path).map_err(|error| format!("Could not reveal the file: {error}"))
-    }
-
-    pub fn open_rules(&self) -> Result<(), String> {
-        ensure_starter_rules(&self.rules_file)
-            .map_err(|error| format!("Could not create rules.toml: {error}"))?;
-        opener::open(&self.rules_file)
-            .map_err(|error| format!("Could not open rules.toml: {error}"))
-    }
-
-    pub fn reveal_rules(&self) -> Result<(), String> {
-        ensure_starter_rules(&self.rules_file)
-            .map_err(|error| format!("Could not create rules.toml: {error}"))?;
-        opener::reveal(&self.rules_file)
-            .map_err(|error| format!("Could not reveal rules.toml: {error}"))
-    }
-}
-
-pub fn ensure_starter_rules(path: &Path) -> std::io::Result<bool> {
-    if path.exists() {
-        return Ok(false);
-    }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let temp = path.with_extension("toml.tmp");
-    fs::write(&temp, STARTER_RULES_TOML)?;
-    match fs::rename(&temp, path) {
-        Ok(()) => Ok(true),
-        Err(_) if path.exists() => {
-            let _ = fs::remove_file(temp);
-            Ok(false)
-        }
-        Err(error) => {
-            let _ = fs::remove_file(temp);
-            Err(error)
-        }
     }
 }
 

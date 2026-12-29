@@ -891,7 +891,7 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
 name = "drift-core"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "globset",
  "regex",
@@ -903,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "drift-desktop"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "auto-launch",
  "drift-core",
@@ -934,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "drift-platform"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "directories",
@@ -950,7 +950,7 @@ dependencies = [
 
 [[package]]
 name = "drift-service"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "drift-core",
@@ -967,10 +967,11 @@ dependencies = [
 
 [[package]]
 name = "drift-store"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "drift-core",
  "rusqlite",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",

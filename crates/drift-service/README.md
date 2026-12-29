@@ -1,7 +1,7 @@
 # drift-service
 
 Headless orchestration for Drift: a single `drift-engine` thread owns the SQLite store,
-one `notify` watcher (watched folders plus the rules directory), the active rule set, and
+one `notify` watcher (watched folders only), the active rule set loaded from the database, and
 every timing check. A second `drift-hash` worker computes lazy BLAKE3 digests off the
 engine thread and posts results back to the engine as messages. The native egui desktop app
 uses `Library` as its service boundary.
@@ -10,16 +10,15 @@ uses `Library` as its service boundary.
 
 1. **Events** — `notify` reports non-`Access` events. Only direct children of a watched
    root matter; ignored names (`.crdownload`, `.part`, `.tmp`, dotfiles, `~$` lock files,
-   `Thumbs.db`, …) never queue. Events for `rules.toml` schedule a debounced rules reload
-   instead (even while paused).
+   `Thumbs.db`, …) never queue. Rule edits are service commands handled by the engine even while paused.
 2. **Stability gate** — a new file becomes a candidate due after `settle` (1.2 s by
    default). While it is a candidate, each change event refreshes the snapshot and pushes
    the due time out. When the due check sees the same size + mtime snapshot, the file has
    been quiet for a full settle window and is probed and inserted into the inbox.
 3. **Suggestions** — inbox listings evaluate the active rules for every pending item
-   (highest priority, declaration order for ties), render destination/filename templates
+   (top/first match wins), render destination/filename templates
    with the local date and home directory, and plan a unique target name. Nothing about a
-   suggestion is cached in the database, so a rules reload refreshes every row.
+   suggestion is cached in the database, so any rule change refreshes every row.
 4. **Inbox** — pending files live in `files` with state `pending`. The engine publishes
    complete inbox snapshots, folder lists, the rules state, history, and counts through
    the `Change` callback.
@@ -30,19 +29,28 @@ uses `Library` as its service boundary.
    refreshed silently. Freshly modified arrivals still settle before entering the inbox.
 6. **Pause** — pausing drops checks and ignores file events (including while starting
    paused). Resuming reconciles, so files that arrived during the pause appear without
-   being lost. Rules edits still reload while paused.
+   being lost. Rule edits still update suggestions while paused.
 7. **Removal** — a vanished tracked file gets `remove_grace` (500 ms) to reappear (atomic
    saves and browser rename dances) before its row is deleted.
 
 ## Rules
 
-The engine reads `rules.toml` at startup and whenever its directory reports a change for
-that file (250 ms debounce). `RuleSet::parse` performs TOML and semantic validation;
-`validate_paths` confirms every destination resolves to an absolute path for the real home
-directory. Any error keeps the last known good set and is published as `RulesState.error`;
-a missing file is a valid empty set. A successful reload publishes the rules and a fresh
-inbox so suggestions update immediately. The rules directory is watched separately from
-watched folders; if the user watches the config directory itself, the two share one watch.
+Rules live in the `rules` table of `drift.db` and are loaded into a compiled `RuleSet` at
+startup. Stored order is evaluation order (top/first match wins); disabling a rule skips
+it without deleting it. Rule mutations (`create_rule`, `update_rule`, `delete_rule`,
+`move_rule`, `set_rule_enabled`) normalize and path-validate the draft through
+`drift-core`, write the store in a transaction, recompile the active set, and publish a
+fresh rules state plus refreshed inbox so pending suggestions update immediately.
+
+Startup migration runs once per database: if the `legacy_rules_imported` meta key is not
+set, the rules table is empty, and `rules.toml` exists at the legacy path, the engine
+imports its rules in descending priority order (declaration order for ties), preserving
+matchers and filename/destination templates, then records the meta marker. The old file is
+never modified. Import errors become a non-blocking `RulesState.error` warning and the
+marker is still recorded so the broken file is not retried forever. Fresh profiles start
+with an empty rules table and no starter file.
+
+The engine no longer watches the config directory or hot-reloads `rules.toml`.
 
 ## Duplicate detection
 
@@ -106,11 +114,9 @@ the bin and otherwise leaves the pending operation for startup recovery.
 `rule_name = "Manual"`. It derives the destination folder from the target path and turns
 it into a template (`{{home}}/...` when under the home directory, otherwise an absolute
 path with `/` separators), picks a name from the extension (`TXT files`) or kind
-(`Image files`) with numeric suffixes on collision, and assigns priority
-`max(existing, 0) + 10`. The new `[[rules]]` block is appended to the existing
-`rules.toml` text, the whole combined document is parsed and path-validated, written with
-`write_atomic`, and reloaded synchronously; any validation or write problem returns an
-error without changing the file.
+(`Image files`) with numeric suffixes on collision, validates a draft through the same
+path as UI-created rules, and inserts it at the top of the ordered rules table so it wins.
+The engine recompiles and publishes refreshed rules and pending suggestions immediately.
 
 ## History
 
@@ -122,7 +128,7 @@ journaled, completed, undone, or recovered.
 
 ## IPC-adjacent commands
 
-`Library` covers inbox/folders/rules/pause, `add_folder`, `remove_folder`,
+`Library` covers inbox/folders/rules/pause, `add_folder`, `remove_folder`, rule CRUD (`rules`, `create_rule`, `update_rule`, `delete_rule`, `move_rule`, `set_rule_enabled`),
 `approve_file`, `file_to_folder`, `ignore_file`, `trash_file`, `undo_operation`,
 `history`, `learn_rule_from_operation`, and `file_path`. It blocks the caller until the
 engine replies; dropping it sends a shutdown command and joins the engine thread.

@@ -65,10 +65,10 @@ or JavaScript build step.
 
 | Path | What it does |
 | ---- | ------------ |
-| `crates/drift-core` | Pure domain types and rules: `Settings`, `AppStatus`, `WatchedFolder`, `InboxItem`, `SuggestionView`, `DuplicateView`, `FiledFile`, `TrashedFile`, `HistoryEntry`, `RuleSet`, `RulesState`, `FileKind`, tokenizing, ignored names, templates, validation, evaluation, starter `rules.toml`. No persistence or OS APIs. |
+| `crates/drift-core` | Pure domain types and rules: `Settings`, `AppStatus`, `WatchedFolder`, `InboxItem`, `SuggestionView`, `DuplicateView`, `FiledFile`, `TrashedFile`, `HistoryEntry`, `Rule`, `RuleDraft`, `RuleMatchers`, `RuleSet`, `RulesState`, `FileKind`, tokenizing, ignored names, templates, draft validation, legacy `rules.toml` import, evaluation. No persistence or OS APIs. |
 | `crates/drift-platform` | OS helpers: per-user directories, atomic settings/text writes, file probing (`infer`), streaming BLAKE3 hashing, recycle-bin move/restore (`trash`), unique-name planning, no-replace moves with cross-volume copy fallback, empty-directory helpers. |
-| `crates/drift-store` | SQLite via bundled `rusqlite` (WAL, foreign keys, `user_version` migrations to v3, refuses newer schemas). Tables: `watched_folders`, `files` (baseline/pending with tokens and lazy `content_hash`), `suggestions`, `operations` (journal kinds `move`/`trash`, states `pending`/`done`/`undone`/`failed`), `filed_files` (filed-copy index for duplicates). |
-| `crates/drift-service` | The `drift-engine` thread plus one `drift-hash` worker: store, `notify` watcher (watched folders + rules directory), rules loading, stability gate, suggestions, duplicates, approve/manual-file/ignore/trash, generic undo, rule learning, history, crash recovery, reconciliation. Exposes `Library`. See [its README](../crates/drift-service/README.md). |
+| `crates/drift-store` | SQLite via bundled `rusqlite` (WAL, foreign keys, `user_version` migrations to v5, refuses newer schemas). Tables: `watched_folders`, `files` (baseline/pending with tokens and lazy `content_hash`), `suggestions`, `operations` (journal kinds `move`/`trash`, states `pending`/`done`/`undone`/`failed`), `filed_files` (filed-copy index for duplicates), `rules` (ordered database rules), `meta`. |
+| `crates/drift-service` | The `drift-engine` thread plus one `drift-hash` worker: store, `notify` watcher (watched folders only), database rules loading/CRUD, stability gate, suggestions, duplicates, approve/manual-file/ignore/trash, generic undo, rule learning, history, crash recovery, reconciliation. Exposes `Library`. See [its README](../crates/drift-service/README.md). |
 | `apps/desktop/native` | Native Rust/egui desktop app: UI, theme/font tokens, tray, global hotkey, native folder picker, autostart, logging, and service adapter. Key modules: `ui.rs` (views and interaction), `theme.rs` (contrast-derived palettes and bundled fonts), `events.rs` (notification actions, protocol URIs, single-instance commands), `notify.rs` plus `notify/windows.rs` and `notify/other.rs`. |
 | `apps/desktop/native/Info.plist` | macOS-only keys merged into the app bundle (`LSUIElement` for a tray-only accessory app). |
 | `apps/desktop/native/Cargo.toml` | Native UI dependencies and cargo-packager bundle metadata. |
@@ -81,20 +81,19 @@ or JavaScript build step.
 
 1. **Events** — `notify` reports non-`Access` events. Only direct children of a watched
    root matter; ignored names (`.crdownload`, `.part`, `.tmp`, dotfiles, `~$` lock files,
-   `Thumbs.db`, …) never queue. Events for `rules.toml` schedule a debounced reload instead
-   (even while paused).
+   `Thumbs.db`, …) never queue. Rule edits are engine commands and still update suggestions while paused.
 2. **Stability gate** — a new file is a candidate due after `settle` (1.2 s default).
    Change events refresh the snapshot and push the deadline out. When the due check sees an
    unchanged size+mtime snapshot, the file is probed and inserted as `pending`.
 3. **Suggestions** — each inbox snapshot evaluates the active rules for every pending item
-   (highest priority, declaration order for ties), renders templates with the local date
+   (top to bottom in stored order; first match wins), renders templates with the local date
    and home directory, and plans a unique target. Suggestions are never cached in SQLite.
 4. **Reconciliation** — startup and resume diff every watched folder against the database:
    untracked files are arrivals (freshly written ones settle first), vanished pending rows
    are forgotten, changed pending rows re-enter the gate, baseline edits refresh silently.
 5. **Pause** — pausing drops queued checks and ignores file events (including when
    starting paused); resuming reconciles, so files that arrived during the pause appear.
-   Rules edits still reload while paused.
+   Rule edits still update suggestions while paused.
 6. **Removal** — a vanished tracked file gets `remove_grace` (500 ms) to reappear before
    its row is deleted, covering atomic-save replacements.
 
@@ -131,9 +130,9 @@ skipped. Hash errors are logged and left uncached; they retry only after metadat
   derives the destination folder from the target path and turns it into a template
   (`{{home}}/...` when under home, else absolute with `/` separators), names the rule from
   the extension (`TXT files`) or kind (`Image files`) with numeric suffixes on collision,
-  and assigns `priority = max(existing, 0) + 10`. The new `[[rules]]` block is appended to
-  the existing `rules.toml`, the combined document is parsed and path-validated, written
-  atomically, and reloaded synchronously. Errors leave the file unchanged.
+  validates the draft like a UI rule, and inserts it at the top of the ordered `rules`
+  table so it wins. The engine recompiles and publishes refreshed rules and pending
+  suggestions immediately. Errors leave the database unchanged.
 
 ### Trash, undo, and history
 
@@ -160,16 +159,24 @@ and rule name (omitted for manual filings); trashes include file name and origin
 `can_undo` is true only for `done` operations. History is republished with inbox changes
 via `Change.history` and the `history-changed` event.
 
-### Rules loading
+### Rules loading and editing
 
-The engine watches the config directory (non-recursively) and reloads `rules.toml` on
-changes with a 250 ms debounce, even while paused. `RuleSet::parse` performs TOML and
-semantic validation; `validate_paths` confirms destinations resolve to absolute paths for
-the real home directory. Errors keep the last-known-good rule set and publish
-`RulesState.error`; a missing file is an empty set. A successful reload publishes the new
-rules and a refreshed inbox. If the user watches the config directory itself, the folder
-watch and rules watch share one OS watch.
+Rules are stored in the ordered `rules` table in `drift.db` (schema v5) and compiled with
+`RuleSet::from_rules` at startup in stored order; disabled rules are skipped. The Rules
+tab edits them through `Library` commands (`rules`, `create_rule`, `update_rule`,
+`delete_rule`, `move_rule`, `set_rule_enabled`). Drafts are normalized and path-validated
+against the real home directory before writing; duplicate names are rejected
+case-insensitively. Successful mutations recompile the active set and publish refreshed
+rules plus inbox snapshots so pending suggestions update immediately, including while
+paused. `RulesState.error` carries non-blocking warnings (for example a legacy import
+problem) and is cleared by the next successful rule edit.
 
+At startup, once per database, if the `legacy_rules_imported` meta marker is absent, the
+rules table is empty, and the legacy `rules.toml` exists, the engine imports it via
+`import_rules_toml` (descending priority, declaration order for ties), preserving matchers
+and templates and leaving the old file untouched. Import errors are reported through
+`RulesState.error` without blocking startup. The config directory is not watched for rule
+edits and there is no runtime `rules.toml` hot reload.
 ## Desktop app, hotkey, and tray
 
 The egui window is hidden at startup while Drift remains in the tray. Running

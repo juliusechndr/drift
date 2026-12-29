@@ -15,8 +15,9 @@ pub use items::{
     TrashedFile, WatchedFolder,
 };
 pub use rules::{
-    RuleInput, RuleMatch, RuleSet, RuleSetError, RuleSummary, RulesState, STARTER_RULES_TOML,
-    TemplateContext, parse_rules,
+    Rule, RuleDraft, RuleInput, RuleMatch, RuleMatchers, RuleSet, RuleSetError, RuleSummary,
+    RulesState, TemplateContext, format_size, import_rules_toml, normalize_rule_draft, parse_rules,
+    parse_size_text, validate_rule_draft,
 };
 pub use settings::{DEFAULT_HOTKEY, Settings, SettingsError, ThemeMode, format_hotkey};
 pub use status::AppStatus;

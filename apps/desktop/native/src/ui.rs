@@ -1,10 +1,12 @@
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use drift_core::{
-    AppStatus, FiledFile, HistoryEntry, InboxItem, RulesState, ThemeMode, TrashedFile,
-    WatchedFolder,
+    AppStatus, FileKind, FiledFile, HistoryEntry, InboxItem, Rule, RuleDraft, RuleInput,
+    RuleMatchers, RuleSet, RulesState, TemplateContext, ThemeMode, TrashedFile, WatchedFolder,
+    format_size, parse_size_text, validate_rule_draft,
 };
 use drift_service::Change;
 use eframe::egui::{
@@ -50,6 +52,42 @@ struct UndoEntry {
     kind: &'static str,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuleFileType {
+    Any,
+    Kind,
+    Extensions,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuleEditorAction {
+    None,
+    Cancel,
+    Save,
+}
+
+struct RuleEditor {
+    id: Option<i64>,
+    name: String,
+    enabled: bool,
+    file_type: RuleFileType,
+    kinds: Vec<FileKind>,
+    extensions: String,
+    name_contains: String,
+    destination_folder: String,
+    raw_destination: String,
+    custom_destination: bool,
+    destination_year: bool,
+    show_advanced: bool,
+    name_regex: String,
+    name_glob: String,
+    size_min: String,
+    size_max: String,
+    filename: String,
+    show_errors: bool,
+    error: Option<String>,
+}
+
 pub struct DriftApp {
     backend: Backend,
     changes: Receiver<Change>,
@@ -57,6 +95,8 @@ pub struct DriftApp {
     inbox: Vec<InboxItem>,
     folders: Vec<WatchedFolder>,
     rules: RulesState,
+    rule_editor: Option<RuleEditor>,
+    confirm_delete_rule: Option<i64>,
     history: Vec<HistoryEntry>,
     status: AppStatus,
     palette: Palette,
@@ -79,6 +119,356 @@ pub struct DriftApp {
     update_state: UpdateState,
     update_tx: Sender<UpdateState>,
     update_rx: Receiver<UpdateState>,
+}
+
+impl RuleEditor {
+    fn new() -> Self {
+        Self {
+            id: None,
+            name: String::new(),
+            enabled: true,
+            file_type: RuleFileType::Any,
+            kinds: Vec::new(),
+            extensions: String::new(),
+            name_contains: String::new(),
+            destination_folder: String::new(),
+            raw_destination: String::new(),
+            custom_destination: false,
+            destination_year: false,
+            show_advanced: false,
+            name_regex: String::new(),
+            name_glob: String::new(),
+            size_min: String::new(),
+            size_max: String::new(),
+            filename: String::new(),
+            show_errors: false,
+            error: None,
+        }
+    }
+
+    fn from_rule(rule: &Rule, home: &Path) -> Self {
+        let file_type = if !rule.matchers.ext.is_empty() {
+            RuleFileType::Extensions
+        } else if !rule.matchers.kind.is_empty() {
+            RuleFileType::Kind
+        } else {
+            RuleFileType::Any
+        };
+        let (folder, simple, year) = parse_destination_for_editor(&rule.destination, home);
+        Self {
+            id: Some(rule.id),
+            name: rule.name.clone(),
+            enabled: rule.enabled,
+            file_type,
+            kinds: rule.matchers.kind.clone(),
+            extensions: rule.matchers.ext.join(", "),
+            name_contains: rule.matchers.name_contains.clone().unwrap_or_default(),
+            destination_folder: folder,
+            raw_destination: rule.destination.clone(),
+            custom_destination: !simple,
+            destination_year: year,
+            show_advanced: false,
+            name_regex: rule.matchers.name_regex.clone().unwrap_or_default(),
+            name_glob: rule.matchers.name_glob.clone().unwrap_or_default(),
+            size_min: rule.matchers.size_min.map(format_size).unwrap_or_default(),
+            size_max: rule.matchers.size_max.map(format_size).unwrap_or_default(),
+            filename: rule.filename.clone().unwrap_or_default(),
+            show_errors: false,
+            error: None,
+        }
+    }
+
+    fn advanced_count(&self) -> usize {
+        let mut count = 0;
+        if !self.name_regex.trim().is_empty() {
+            count += 1;
+        }
+        if !self.name_glob.trim().is_empty() {
+            count += 1;
+        }
+        if !self.size_min.trim().is_empty() {
+            count += 1;
+        }
+        if !self.size_max.trim().is_empty() {
+            count += 1;
+        }
+        if !self.filename.trim().is_empty() {
+            count += 1;
+        }
+        if self.custom_destination {
+            count += 1;
+        }
+        count
+    }
+
+    fn destination_problem(&self) -> Option<&'static str> {
+        if self.custom_destination {
+            if self.raw_destination.trim().is_empty() {
+                Some("Enter a destination template, or choose a folder.")
+            } else {
+                None
+            }
+        } else if self.destination_folder.trim().is_empty() {
+            Some("Choose a destination folder.")
+        } else {
+            None
+        }
+    }
+
+    fn file_type_problem(&self) -> Option<&'static str> {
+        match self.file_type {
+            RuleFileType::Kind if self.kinds.is_empty() => Some("Choose at least one file kind."),
+            RuleFileType::Extensions if parse_extensions(&self.extensions).is_empty() => {
+                Some("Add at least one file extension, such as pdf.")
+            }
+            _ => None,
+        }
+    }
+
+    fn build_draft(&self, home: &Path) -> Result<RuleDraft, String> {
+        let destination = if self.custom_destination {
+            let raw = self.raw_destination.trim();
+            if raw.is_empty() {
+                return Err("Enter a destination template, or choose a folder.".to_owned());
+            }
+            raw.to_owned()
+        } else {
+            let folder = self.destination_folder.trim();
+            if folder.is_empty() {
+                return Err("Choose a destination folder.".to_owned());
+            }
+            encode_folder_destination(folder, home, self.destination_year)
+        };
+
+        let (ext, kind) = match self.file_type {
+            RuleFileType::Any => (Vec::new(), Vec::new()),
+            RuleFileType::Kind => {
+                if self.kinds.is_empty() {
+                    return Err("Choose at least one file kind.".to_owned());
+                }
+                (Vec::new(), self.kinds.clone())
+            }
+            RuleFileType::Extensions => {
+                let exts = parse_extensions(&self.extensions);
+                if exts.is_empty() {
+                    return Err("Add at least one file extension, such as pdf.".to_owned());
+                }
+                (exts, Vec::new())
+            }
+        };
+
+        let size_min = parse_optional_size(&self.size_min, "Minimum size")?;
+        let size_max = parse_optional_size(&self.size_max, "Maximum size")?;
+        let matchers = RuleMatchers {
+            ext,
+            kind,
+            name_contains: non_empty_trimmed(&self.name_contains),
+            name_regex: non_empty_trimmed(&self.name_regex),
+            name_glob: non_empty_trimmed(&self.name_glob),
+            size_min,
+            size_max,
+        };
+        if matches!(self.file_type, RuleFileType::Any)
+            && matchers.name_contains.is_none()
+            && matchers.name_regex.is_none()
+            && matchers.name_glob.is_none()
+            && matchers.size_min.is_none()
+            && matchers.size_max.is_none()
+        {
+            return Err(
+                "Add a condition: choose a file type, enter part of the file name, or open Advanced options."
+                    .to_owned(),
+            );
+        }
+
+        let requested_name = self.name.trim().to_owned();
+        let mut draft = RuleDraft {
+            name: if requested_name.is_empty() {
+                "Rule".to_owned()
+            } else {
+                requested_name.clone()
+            },
+            enabled: self.enabled,
+            destination,
+            filename: non_empty_trimmed(&self.filename),
+            matchers,
+        };
+        draft = validate_rule_draft(draft, home).map_err(|err| err.to_string())?;
+        draft.name = requested_name;
+        Ok(draft)
+    }
+}
+
+fn non_empty_trimmed(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn parse_optional_size(text: &str, label: &str) -> Result<Option<u64>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    parse_size_text(trimmed)
+        .map(Some)
+        .map_err(|err| format!("{label}: {err}"))
+}
+
+fn parse_extensions(text: &str) -> Vec<String> {
+    text.split(|ch: char| ch == ',' || ch == ';' || ch.is_whitespace())
+        .map(|part| part.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+fn parse_destination_for_editor(template: &str, home: &Path) -> (String, bool, bool) {
+    let trimmed = template.trim();
+    let (base, year) = if let Some(rest) = trimmed.strip_suffix("/{{year}}") {
+        (rest.to_owned(), true)
+    } else if let Some(rest) = trimmed.strip_suffix("\\{{year}}") {
+        (rest.to_owned(), true)
+    } else {
+        (trimmed.to_owned(), false)
+    };
+    let expanded = if base == "{{home}}" {
+        Some(home.to_path_buf())
+    } else if let Some(rest) = base
+        .strip_prefix("{{home}}/")
+        .or_else(|| base.strip_prefix("{{home}}\\"))
+    {
+        Some(home.join(rest.replace('/', std::path::MAIN_SEPARATOR_STR)))
+    } else if !base.contains("{{") && Path::new(&base).is_absolute() {
+        Some(PathBuf::from(
+            base.replace('/', std::path::MAIN_SEPARATOR_STR),
+        ))
+    } else {
+        None
+    };
+    match expanded {
+        Some(path) => (path.display().to_string(), true, year),
+        None => (String::new(), false, year),
+    }
+}
+
+fn encode_folder_destination(folder: &str, home: &Path, year: bool) -> String {
+    let path = Path::new(folder);
+    let mut encoded = match path.strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "{{home}}".to_owned(),
+        Ok(rest) => format!("{{{{home}}}}/{}", rest.to_string_lossy().replace('\\', "/")),
+        Err(_) => folder.replace('\\', "/"),
+    };
+    if year {
+        if encoded.ends_with('/') {
+            encoded.push_str("{{year}}");
+        } else {
+            encoded.push_str("/{{year}}");
+        }
+    }
+    encoded
+}
+
+fn friendly_destination(template: &str) -> String {
+    template
+        .replace("{{home}}", "~")
+        .replace("{{year}}", "<year>")
+        .replace("{{month}}", "<month>")
+        .replace("{{day}}", "<day>")
+}
+
+fn kind_plural(kind: FileKind) -> &'static str {
+    match kind {
+        FileKind::Image => "Images",
+        FileKind::Document => "Documents",
+        FileKind::Archive => "Archives",
+        FileKind::Installer => "Installers",
+        FileKind::Audio => "Audio files",
+        FileKind::Video => "Videos",
+        FileKind::Code => "Code files",
+        FileKind::Other => "Other files",
+    }
+}
+
+fn describe_matchers(matchers: &RuleMatchers) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !matchers.ext.is_empty() {
+        let exts = matchers
+            .ext
+            .iter()
+            .map(|ext| ext.to_ascii_uppercase())
+            .collect::<Vec<_>>()
+            .join(" or ");
+        parts.push(format!("{exts} files"));
+    }
+    if !matchers.kind.is_empty() {
+        let kinds = matchers
+            .kind
+            .iter()
+            .map(|kind| kind_plural(*kind))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        parts.push(kinds);
+    }
+    if let Some(contains) = &matchers.name_contains {
+        parts.push(format!("name contains \"{contains}\""));
+    }
+    if let Some(regex) = &matchers.name_regex {
+        parts.push(format!("name matches /{regex}/"));
+    }
+    if let Some(glob) = &matchers.name_glob {
+        parts.push(format!("name matches \"{glob}\""));
+    }
+    match (matchers.size_min, matchers.size_max) {
+        (Some(min), Some(max)) => {
+            parts.push(format!("size {} to {}", format_size(min), format_size(max)))
+        }
+        (Some(min), None) => parts.push(format!("at least {}", format_size(min))),
+        (None, Some(max)) => parts.push(format!("at most {}", format_size(max))),
+        (None, None) => {}
+    }
+    if parts.is_empty() {
+        "Any file".to_owned()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn preview_match_count(draft: &RuleDraft, home: &Path, inbox: &[InboxItem]) -> Option<usize> {
+    let rule = Rule {
+        id: 0,
+        name: if draft.name.is_empty() {
+            "Rule".to_owned()
+        } else {
+            draft.name.clone()
+        },
+        enabled: true,
+        destination: draft.destination.clone(),
+        filename: draft.filename.clone(),
+        matchers: draft.matchers.clone(),
+    };
+    let rules = RuleSet::from_rules(&[rule]).ok()?;
+    let context = TemplateContext {
+        home,
+        year: 2026,
+        month: 1,
+        day: 1,
+    };
+    let count = inbox
+        .iter()
+        .filter(|item| {
+            rules
+                .evaluate(
+                    &RuleInput {
+                        name: &item.name,
+                        ext: &item.ext,
+                        kind: item.kind,
+                        size_bytes: item.size_bytes,
+                    },
+                    &context,
+                )
+                .is_some()
+        })
+        .count();
+    Some(count)
 }
 
 impl DriftApp {
@@ -113,10 +503,11 @@ impl DriftApp {
             inbox: Vec::new(),
             folders: Vec::new(),
             rules: RulesState {
-                path: String::new(),
                 rules: Vec::new(),
                 error: None,
             },
+            rule_editor: None,
+            confirm_delete_rule: None,
             history: Vec::new(),
             loaded: false,
             view: View::Inbox,
@@ -365,6 +756,8 @@ impl DriftApp {
     }
 
     fn set_view(&mut self, view: View) {
+        self.rule_editor = None;
+        self.confirm_delete_rule = None;
         self.view = view;
         self.notice = None;
     }
@@ -678,6 +1071,12 @@ impl DriftApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        if self.rule_editor.is_some() {
+            if ctx.input(|input| input.key_pressed(Key::Escape)) {
+                self.rule_editor = None;
+            }
+            return;
+        }
         let widget_focused = ctx.memory(|memory| memory.focused().is_some());
         let (escape, undo, down, up, enter, choose, trash, ignore, open, reveal, view_keys) = ctx
             .input(|input| {
@@ -703,6 +1102,9 @@ impl DriftApp {
                 )
             });
         if escape {
+            if self.confirm_delete_rule.take().is_some() {
+                return;
+            }
             self.close(ctx);
         }
         if undo {
@@ -827,7 +1229,12 @@ impl DriftApp {
             for (view, title, key, count) in [
                 (View::Inbox, "Inbox", "1", Some(self.inbox.len())),
                 (View::Folders, "Folders", "2", Some(self.folders.len())),
-                (View::Rules, "Rules", "3", None),
+                (
+                    View::Rules,
+                    "Rules",
+                    "3",
+                    self.loaded.then_some(self.rules.rules.len()),
+                ),
                 (View::History, "History", "4", None),
             ] {
                 let label = match count {
@@ -1323,34 +1730,47 @@ impl DriftApp {
     }
 
     fn draw_rules(&mut self, ui: &mut egui::Ui) {
+        if self.rule_editor.is_some() {
+            self.draw_rule_editor(ui);
+        } else {
+            self.draw_rules_list(ui);
+        }
+    }
+
+    fn start_new_rule(&mut self) {
+        self.confirm_delete_rule = None;
+        self.rule_editor = Some(RuleEditor::new());
+    }
+
+    fn start_edit_rule(&mut self, rule: &Rule) {
+        let home = drift_platform::home_dir().unwrap_or_default();
+        self.confirm_delete_rule = None;
+        self.rule_editor = Some(RuleEditor::from_rule(rule, &home));
+    }
+
+    fn draw_rules_list(&mut self, ui: &mut egui::Ui) {
         let palette = self.palette;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 page_heading(ui, &palette, "Rules", "");
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new(self.rules.path.as_str())
-                        .font(theme::mono(12.5))
+                    RichText::new("Checked from top to bottom - the first matching rule wins.")
+                        .font(theme::regular(13.5))
                         .color(palette.muted),
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if plain_button(ui, "Edit", "Open rules.toml in your text editor").clicked()
-                    && let Err(error) = self.backend.open_rules()
+                if primary_button(
+                    ui,
+                    &palette,
+                    "New rule",
+                    "",
+                    "Create a rule for incoming files",
+                )
+                .clicked()
                 {
-                    self.set_error(error);
-                }
-                if plain_button(ui, "Reveal", "Show rules.toml in the file manager").clicked()
-                    && let Err(error) = self.backend.reveal_rules()
-                {
-                    self.set_error(error);
-                }
-                if plain_button(ui, "Reload", "Reload rules.toml now").clicked() {
-                    if let Err(error) = self.backend.reload_rules() {
-                        self.set_error(error);
-                    } else {
-                        self.refresh_all();
-                    }
+                    self.start_new_rule();
                 }
             });
         });
@@ -1363,15 +1783,15 @@ impl DriftApp {
             .show(ui, |ui| {
                 if let Some(error) = &self.rules.error {
                     egui::Frame::new()
-                        .fill(palette.pale_rose)
-                        .stroke(Stroke::new(1.5, palette.rose))
+                        .fill(palette.pale_amber)
+                        .stroke(Stroke::new(1.5, palette.amber))
                         .inner_margin(12)
                         .corner_radius(8)
                         .show(ui, |ui| {
                             ui.label(
-                                RichText::new("Rules could not be loaded")
+                                RichText::new("Rules warning")
                                     .font(theme::semibold(15.0))
-                                    .color(palette.rose),
+                                    .color(palette.amber),
                             );
                             ui.add_space(2.0);
                             ui.label(
@@ -1383,14 +1803,52 @@ impl DriftApp {
                     ui.add_space(10.0);
                 }
                 if self.rules.rules.is_empty() {
-                    ui.label(
-                        RichText::new("No rules in rules.toml.")
-                            .font(theme::regular(14.5))
-                            .color(palette.muted),
-                    );
+                    egui::Frame::new()
+                        .fill(palette.faint)
+                        .stroke(Stroke::new(1.0, palette.line))
+                        .corner_radius(8)
+                        .inner_margin(20)
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new("No rules yet")
+                                        .font(theme::semibold(18.0))
+                                        .color(palette.ink),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Add a rule and Drift will suggest where matching files should go. Nothing moves without your approval.",
+                                    )
+                                    .font(theme::regular(14.0))
+                                    .color(palette.muted),
+                                );
+                                ui.add_space(12.0);
+                                if primary_button(
+                                    ui,
+                                    &palette,
+                                    "Add rule",
+                                    "",
+                                    "Create your first rule",
+                                )
+                                .clicked()
+                                {
+                                    self.start_new_rule();
+                                }
+                            });
+                        });
                     return;
                 }
-                for rule in &self.rules.rules {
+
+                let rule_count = self.rules.rules.len();
+                for (index, rule) in self.rules.rules.clone().into_iter().enumerate() {
+                    let disabled = !rule.enabled;
+                    let title_color = if disabled {
+                        palette.muted
+                    } else {
+                        palette.ink
+                    };
                     egui::Frame::new()
                         .fill(palette.faint)
                         .stroke(Stroke::new(1.0, palette.line))
@@ -1398,41 +1856,780 @@ impl DriftApp {
                         .inner_margin(12)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!("{}", rule.priority))
-                                        .font(theme::mono(14.0))
-                                        .color(palette.accent_text),
-                                );
                                 ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(&rule.name)
-                                            .font(theme::semibold(15.0))
-                                            .color(palette.ink),
-                                    );
-                                    ui.label(
-                                        RichText::new(&rule.description)
-                                            .font(theme::regular(13.5))
-                                            .color(palette.muted),
-                                    );
                                     ui.add_space(2.0);
+                                    if switch(
+                                        ui,
+                                        &palette,
+                                        rule.enabled,
+                                        &format!("Rule {} enabled", rule.name),
+                                    )
+                                    .on_hover_text(if rule.enabled {
+                                        "Enabled - click to pause this rule"
+                                    } else {
+                                        "Paused - click to enable this rule"
+                                    })
+                                    .clicked()
+                                    {
+                                        if let Err(error) =
+                                            self.backend.set_rule_enabled(rule.id, !rule.enabled)
+                                        {
+                                            self.set_error(error);
+                                        } else {
+                                            self.refresh_all();
+                                        }
+                                    }
                                     ui.label(
-                                        RichText::new(format!("→ {}", rule.destination))
-                                            .font(theme::mono(13.0))
-                                            .color(palette.ink),
+                                        RichText::new(if rule.enabled {
+                                            "Enabled"
+                                        } else {
+                                            "Paused"
+                                        })
+                                        .font(theme::regular(12.0))
+                                        .color(palette.muted),
                                     );
-                                    if let Some(filename) = &rule.filename {
+                                });
+                                let controls_width = 270.0_f32;
+                                let content_width =
+                                    (ui.available_width() - controls_width - 10.0).max(140.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(content_width, 0.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("{}", index + 1))
+                                                    .font(theme::mono(13.0))
+                                                    .color(palette.accent_text),
+                                            );
+                                            ui.label(
+                                                RichText::new(&rule.name)
+                                                    .font(theme::semibold(15.5))
+                                                    .color(title_color),
+                                            );
+                                            if disabled {
+                                                badge(
+                                                    ui,
+                                                    palette.pale_amber,
+                                                    palette.amber,
+                                                    palette.amber,
+                                                    "Paused",
+                                                );
+                                            }
+                                        });
                                         ui.label(
-                                            RichText::new(format!("Filename: {filename}"))
-                                                .font(theme::regular(13.0))
+                                            RichText::new(describe_matchers(&rule.matchers))
+                                                .font(theme::regular(13.5))
                                                 .color(palette.muted),
                                         );
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "-> {}",
+                                                friendly_destination(&rule.destination)
+                                            ))
+                                            .font(theme::mono(13.0))
+                                            .color(if disabled {
+                                                palette.muted
+                                            } else {
+                                                palette.ink
+                                            }),
+                                        );
+                                        if let Some(filename) = &rule.filename {
+                                            ui.label(
+                                                RichText::new(format!("Renames to: {filename}"))
+                                                    .font(theme::regular(13.0))
+                                                    .color(palette.muted),
+                                            );
+                                        }
+                                    },
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                    if plain_button(
+                                        ui,
+                                        "Delete",
+                                        &format!("Delete rule {}", rule.name),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.confirm_delete_rule = Some(rule.id);
                                     }
+                                    if plain_button(
+                                        ui,
+                                        "Edit",
+                                        &format!("Edit rule {}", rule.name),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.start_edit_rule(&rule);
+                                    }
+                                    ui.add_enabled_ui(index + 1 < rule_count, |ui| {
+                                        if plain_button(
+                                            ui,
+                                            "Down",
+                                            "Move this rule later in the list",
+                                        )
+                                        .clicked()
+                                        {
+                                            if let Err(error) = self.backend.move_rule(rule.id, 1)
+                                            {
+                                                self.set_error(error);
+                                            } else {
+                                                self.refresh_all();
+                                            }
+                                        }
+                                    });
+                                    ui.add_enabled_ui(index > 0, |ui| {
+                                        if plain_button(
+                                            ui,
+                                            "Up",
+                                            "Move this rule earlier in the list",
+                                        )
+                                        .clicked()
+                                        {
+                                            if let Err(error) = self.backend.move_rule(rule.id, -1)
+                                            {
+                                                self.set_error(error);
+                                            } else {
+                                                self.refresh_all();
+                                            }
+                                        }
+                                    });
                                 });
                             });
+                            if self.confirm_delete_rule == Some(rule.id) {
+                                ui.add_space(8.0);
+                                egui::Frame::new()
+                                    .fill(palette.pale_rose)
+                                    .stroke(Stroke::new(1.5, palette.rose))
+                                    .corner_radius(6)
+                                    .inner_margin(10)
+                                    .show(ui, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Delete \"{}\"?",
+                                                    rule.name
+                                                ))
+                                                .font(theme::semibold(14.0))
+                                                .color(palette.rose),
+                                            );
+                                            ui.label(
+                                                RichText::new(
+                                                    "Existing files will not be moved.",
+                                                )
+                                                .font(theme::regular(13.5))
+                                                .color(palette.ink),
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if plain_button(
+                                                ui,
+                                                "Delete rule",
+                                                "Confirm deleting this rule",
+                                            )
+                                            .clicked()
+                                            {
+                                                match self.backend.delete_rule(rule.id) {
+                                                    Ok(()) => {
+                                                        self.confirm_delete_rule = None;
+                                                        self.info(format!(
+                                                            "Deleted rule \"{}\".",
+                                                            rule.name
+                                                        ));
+                                                        self.refresh_all();
+                                                    }
+                                                    Err(error) => self.set_error(error),
+                                                }
+                                            }
+                                            if plain_button(ui, "Cancel", "Keep this rule")
+                                                .clicked()
+                                            {
+                                                self.confirm_delete_rule = None;
+                                            }
+                                        });
+                                    });
+                            }
                         });
                     ui.add_space(8.0);
                 }
             });
+    }
+
+    fn draw_rule_editor(&mut self, ui: &mut egui::Ui) {
+        let Some(mut editor) = self.rule_editor.take() else {
+            return;
+        };
+        let palette = self.palette;
+        let home = drift_platform::home_dir().unwrap_or_default();
+        let editing = editor.id.is_some();
+        let mut action = RuleEditorAction::None;
+        let mut dirty = false;
+
+        page_heading(
+            ui,
+            &palette,
+            if editing { "Edit rule" } else { "New rule" },
+            "",
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(
+                "Rules are checked from top to bottom. Leave the name blank to generate one.",
+            )
+            .font(theme::regular(13.5))
+            .color(palette.muted),
+        );
+        ui.add_space(10.0);
+
+        let scroll_height = (ui.available_height() - 54.0).max(120.0);
+        egui::ScrollArea::vertical()
+            .max_height(scroll_height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                field_label(ui, &palette, "Name");
+                let name_resp = rule_text_field(
+                    ui,
+                    &palette,
+                    &mut editor.name,
+                    "Automatic (from the destination or conditions)",
+                    ui.available_width(),
+                );
+                dirty |= name_resp.changed();
+                ui.label(
+                    RichText::new("Optional. Must be unique; a number is added if needed.")
+                        .font(theme::regular(12.5))
+                        .color(palette.muted),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if switch(ui, &palette, editor.enabled, "Rule enabled").clicked() {
+                        editor.enabled = !editor.enabled;
+                        dirty = true;
+                    }
+                    ui.label(
+                        RichText::new(if editor.enabled { "Enabled" } else { "Paused" })
+                            .font(theme::medium(14.0))
+                            .color(palette.ink),
+                    );
+                });
+                ui.add_space(10.0);
+
+                field_label(ui, &palette, "File type");
+                ui.horizontal(|ui| {
+                    if segment_button(
+                        ui,
+                        &palette,
+                        "Any",
+                        editor.file_type == RuleFileType::Any,
+                        "Match any file type",
+                    )
+                    .clicked()
+                    {
+                        editor.file_type = RuleFileType::Any;
+                        dirty = true;
+                    }
+                    if segment_button(
+                        ui,
+                        &palette,
+                        "Kinds",
+                        editor.file_type == RuleFileType::Kind,
+                        "Match broad file kinds",
+                    )
+                    .clicked()
+                    {
+                        editor.file_type = RuleFileType::Kind;
+                        dirty = true;
+                    }
+                    if segment_button(
+                        ui,
+                        &palette,
+                        "Extensions",
+                        editor.file_type == RuleFileType::Extensions,
+                        "Match specific file extensions",
+                    )
+                    .clicked()
+                    {
+                        editor.file_type = RuleFileType::Extensions;
+                        dirty = true;
+                    }
+                });
+                match editor.file_type {
+                    RuleFileType::Any => {
+                        ui.label(
+                            RichText::new(
+                                "Matches any file type. Narrow it with a name or advanced condition.",
+                            )
+                            .font(theme::regular(12.5))
+                            .color(palette.muted),
+                        );
+                    }
+                    RuleFileType::Kind => {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for kind in [
+                                FileKind::Image,
+                                FileKind::Document,
+                                FileKind::Archive,
+                                FileKind::Installer,
+                                FileKind::Audio,
+                                FileKind::Video,
+                                FileKind::Code,
+                                FileKind::Other,
+                            ] {
+                                let selected = editor.kinds.contains(&kind);
+                                let label = match kind {
+                                    FileKind::Other => "Other",
+                                    other => file_kind(&other),
+                                };
+                                if segment_button(
+                                    ui,
+                                    &palette,
+                                    label,
+                                    selected,
+                                    &format!("Match {}", kind_plural(kind)),
+                                )
+                                .clicked()
+                                {
+                                    if selected {
+                                        editor.kinds.retain(|k| *k != kind);
+                                    } else {
+                                        editor.kinds.push(kind);
+                                    }
+                                    dirty = true;
+                                }
+                            }
+                        });
+                    }
+                    RuleFileType::Extensions => {
+                        ui.add_space(4.0);
+                        let resp = rule_text_field(
+                            ui,
+                            &palette,
+                            &mut editor.extensions,
+                            "pdf, docx, txt",
+                            ui.available_width(),
+                        );
+                        dirty |= resp.changed();
+                        ui.label(
+                            RichText::new(
+                                "Separate extensions with commas or spaces. Case does not matter.",
+                            )
+                            .font(theme::regular(12.5))
+                            .color(palette.muted),
+                        );
+                    }
+                }
+                if editor.show_errors
+                    && let Some(problem) = editor.file_type_problem()
+                {
+                    field_error(ui, &palette, problem);
+                }
+                ui.add_space(10.0);
+
+                field_label(ui, &palette, "Name contains");
+                let contains_resp = rule_text_field(
+                    ui,
+                    &palette,
+                    &mut editor.name_contains,
+                    "Optional - part of the filename, e.g. invoice",
+                    ui.available_width(),
+                );
+                dirty |= contains_resp.changed();
+                ui.label(
+                    RichText::new(
+                        "Simple text match on the whole filename; ignores capitalization.",
+                    )
+                    .font(theme::regular(12.5))
+                    .color(palette.muted),
+                );
+                ui.add_space(10.0);
+
+                field_label(ui, &palette, "Save files to");
+                if editor.custom_destination {
+                    egui::Frame::new()
+                        .fill(palette.faint)
+                        .stroke(Stroke::new(1.0, palette.control_border))
+                        .corner_radius(6)
+                        .inner_margin(Margin::symmetric(8, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(
+                                RichText::new(
+                                    "Custom destination template (edit in Advanced options)",
+                                )
+                                .font(theme::regular(13.5))
+                                .color(palette.muted),
+                            );
+                        });
+                } else {
+                    let folder_text = if editor.destination_folder.is_empty() {
+                        "No folder chosen".to_owned()
+                    } else {
+                        editor.destination_folder.clone()
+                    };
+                    egui::Frame::new()
+                        .fill(palette.faint)
+                        .stroke(Stroke::new(1.0, palette.control_border))
+                        .corner_radius(6)
+                        .inner_margin(Margin::symmetric(8, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            let color = if editor.destination_folder.is_empty() {
+                                palette.muted
+                            } else {
+                                palette.ink
+                            };
+                            ui.label(
+                                RichText::new(folder_text)
+                                    .font(theme::regular(13.5))
+                                    .color(color),
+                            );
+                        });
+                }
+                ui.horizontal(|ui| {
+                    if plain_button(ui, "Choose folder...", "Pick the destination folder").clicked()
+                        && let Some(path) = self.pick_folder("Choose a destination folder")
+                    {
+                        editor.destination_folder = path.display().to_string();
+                        editor.custom_destination = false;
+                        editor.raw_destination = encode_folder_destination(
+                            &editor.destination_folder,
+                            &home,
+                            editor.destination_year,
+                        );
+                        dirty = true;
+                    }
+                    if !editor.custom_destination {
+                        let year_resp = ui.checkbox(
+                            &mut editor.destination_year,
+                            "Add a year subfolder ({{year}})",
+                        );
+                        if year_resp.changed() {
+                            editor.raw_destination = encode_folder_destination(
+                                &editor.destination_folder,
+                                &home,
+                                editor.destination_year,
+                            );
+                            dirty = true;
+                        }
+                    }
+                });
+                if !editor.custom_destination && !editor.destination_folder.is_empty() {
+                    ui.label(
+                        RichText::new(format!(
+                            "Saved as {}",
+                            friendly_destination(&editor.raw_destination)
+                        ))
+                        .font(theme::mono(12.5))
+                        .color(palette.muted),
+                    );
+                }
+                if editor.show_errors
+                    && let Some(problem) = editor.destination_problem()
+                {
+                    field_error(ui, &palette, problem);
+                }
+                ui.add_space(10.0);
+
+                let adv_label = if editor.show_advanced {
+                    "Hide advanced options".to_owned()
+                } else {
+                    let count = editor.advanced_count();
+                    if count > 0 {
+                        format!("Show advanced options ({count} set)")
+                    } else {
+                        "Show advanced options".to_owned()
+                    }
+                };
+                if plain_button(
+                    ui,
+                    &adv_label,
+                    "Regex, glob, size limits, renaming and destination template",
+                )
+                .clicked()
+                {
+                    editor.show_advanced = !editor.show_advanced;
+                }
+                if editor.show_advanced {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(palette.faint)
+                        .stroke(Stroke::new(1.0, palette.line))
+                        .corner_radius(8)
+                        .inner_margin(12)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Advanced options")
+                                    .font(theme::semibold(14.5))
+                                    .color(palette.ink),
+                            );
+                            ui.add_space(6.0);
+                            field_label(ui, &palette, "Name matches regex");
+                            let resp = rule_text_field(
+                                ui,
+                                &palette,
+                                &mut editor.name_regex,
+                                "e.g. (?i)invoice|receipt",
+                                ui.available_width(),
+                            );
+                            dirty |= resp.changed();
+                            ui.add_space(8.0);
+                            field_label(ui, &palette, "Name matches glob");
+                            let resp = rule_text_field(
+                                ui,
+                                &palette,
+                                &mut editor.name_glob,
+                                "e.g. Screen*shot*",
+                                ui.available_width(),
+                            );
+                            dirty |= resp.changed();
+                            ui.add_space(8.0);
+                            let half = ((ui.available_width() - 12.0) / 2.0).max(120.0);
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    field_label(ui, &palette, "Minimum size");
+                                    let resp = rule_text_field(
+                                        ui,
+                                        &palette,
+                                        &mut editor.size_min,
+                                        "e.g. 500 KB",
+                                        half,
+                                    );
+                                    dirty |= resp.changed();
+                                });
+                                ui.vertical(|ui| {
+                                    field_label(ui, &palette, "Maximum size");
+                                    let resp = rule_text_field(
+                                        ui,
+                                        &palette,
+                                        &mut editor.size_max,
+                                        "e.g. 2 GB",
+                                        half,
+                                    );
+                                    dirty |= resp.changed();
+                                });
+                            });
+                            ui.label(
+                                RichText::new("Sizes use B, KB, MB, GB, or TB.")
+                                    .font(theme::regular(12.5))
+                                    .color(palette.muted),
+                            );
+                            ui.add_space(8.0);
+                            field_label(ui, &palette, "Rename files (filename template)");
+                            let resp = rule_text_field(
+                                ui,
+                                &palette,
+                                &mut editor.filename,
+                                "Leave blank to keep the original name",
+                                ui.available_width(),
+                            );
+                            dirty |= resp.changed();
+                            ui.label(
+                                RichText::new(
+                                    "Variables: {{stem}}, {{ext}}, {{rule}}, {{year}}, {{month}}, {{day}}",
+                                )
+                                .font(theme::mono(12.5))
+                                .color(palette.muted),
+                            );
+                            ui.add_space(8.0);
+                            field_label(ui, &palette, "Destination template");
+                            let resp = rule_text_field(
+                                ui,
+                                &palette,
+                                &mut editor.raw_destination,
+                                "{{home}}/Documents/{{year}}",
+                                ui.available_width(),
+                            );
+                            if resp.changed() {
+                                editor.custom_destination = true;
+                                dirty = true;
+                            }
+                            ui.label(
+                                RichText::new(
+                                    "Use {{home}}, {{year}}, {{month}}, {{day}}. Choosing a folder above switches back to the folder picker.",
+                                )
+                                .font(theme::regular(12.5))
+                                .color(palette.muted),
+                            );
+                        });
+                }
+                ui.add_space(10.0);
+
+                match editor.build_draft(&home) {
+                    Ok(draft) => {
+                        let summary = describe_matchers(&draft.matchers);
+                        let destination = friendly_destination(&draft.destination);
+                        let count = preview_match_count(&draft, &home, &self.inbox);
+                        egui::Frame::new()
+                            .fill(palette.pale_blue)
+                            .stroke(Stroke::new(1.0, palette.blue))
+                            .corner_radius(8)
+                            .inner_margin(12)
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("Preview")
+                                        .font(theme::semibold(14.0))
+                                        .color(palette.blue),
+                                );
+                                ui.add_space(2.0);
+                                let name_line = if draft.name.is_empty() {
+                                    "Name: automatic".to_owned()
+                                } else {
+                                    format!("Name: {}", draft.name)
+                                };
+                                ui.label(
+                                    RichText::new(format!("{name_line} · {summary}"))
+                                        .font(theme::regular(13.5))
+                                        .color(palette.ink),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Sends matching files to {destination}"
+                                    ))
+                                    .font(theme::regular(13.5))
+                                    .color(palette.ink),
+                                );
+                                if let Some(filename) = &draft.filename {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Renames files using: {filename}"
+                                        ))
+                                        .font(theme::regular(13.5))
+                                        .color(palette.ink),
+                                    );
+                                }
+                                if let Some(count) = count {
+                                    let line = match count {
+                                        0 => {
+                                            "Matches no files waiting in the Inbox right now."
+                                                .to_owned()
+                                        }
+                                        1 => {
+                                            "Matches 1 file waiting in the Inbox right now."
+                                                .to_owned()
+                                        }
+                                        n => format!(
+                                            "Matches {n} files waiting in the Inbox right now."
+                                        ),
+                                    };
+                                    ui.label(
+                                        RichText::new(line)
+                                            .font(theme::medium(13.5))
+                                            .color(palette.blue),
+                                    );
+                                }
+                            });
+                    }
+                    Err(message) => {
+                        if editor.show_errors {
+                            egui::Frame::new()
+                                .fill(palette.pale_rose)
+                                .stroke(Stroke::new(1.5, palette.rose))
+                                .corner_radius(8)
+                                .inner_margin(12)
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Check this rule")
+                                            .font(theme::semibold(14.0))
+                                            .color(palette.rose),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(&message)
+                                            .font(theme::regular(13.5))
+                                            .color(palette.ink),
+                                    );
+                                });
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    "Complete the rule to see a preview and matched Inbox count.",
+                                )
+                                .font(theme::regular(13.0))
+                                .color(palette.muted),
+                            );
+                        }
+                    }
+                }
+                if let Some(error) = &editor.error {
+                    ui.add_space(8.0);
+                    egui::Frame::new()
+                        .fill(palette.pale_rose)
+                        .stroke(Stroke::new(1.5, palette.rose))
+                        .corner_radius(8)
+                        .inner_margin(12)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Could not save rule")
+                                    .font(theme::semibold(14.0))
+                                    .color(palette.rose),
+                            );
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(error)
+                                    .font(theme::regular(13.5))
+                                    .color(palette.ink),
+                            );
+                        });
+                }
+            });
+
+        if dirty {
+            editor.error = None;
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let save_label = if editing {
+                    "Save changes"
+                } else {
+                    "Create rule"
+                };
+                if primary_button(ui, &palette, save_label, "", "Save this rule").clicked() {
+                    action = RuleEditorAction::Save;
+                }
+                if plain_button(ui, "Cancel", "Discard changes and return to rules").clicked() {
+                    action = RuleEditorAction::Cancel;
+                }
+            });
+        });
+
+        match action {
+            RuleEditorAction::Cancel => {}
+            RuleEditorAction::None => {
+                self.rule_editor = Some(editor);
+            }
+            RuleEditorAction::Save => {
+                editor.show_errors = true;
+                match editor.build_draft(&home) {
+                    Err(_) => {
+                        self.rule_editor = Some(editor);
+                    }
+                    Ok(draft) => {
+                        let result = match editor.id {
+                            Some(id) => self.backend.update_rule(id, draft),
+                            None => self.backend.create_rule(draft),
+                        };
+                        match result {
+                            Ok(rule) => {
+                                self.rule_editor = None;
+                                self.success(format!("Saved rule \"{}\".", rule.name), None);
+                                self.refresh_all();
+                            }
+                            Err(error) => {
+                                editor.error = Some(error);
+                                self.rule_editor = Some(editor);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn draw_history(&mut self, ui: &mut egui::Ui) {
@@ -2016,6 +3213,49 @@ impl eframe::App for DriftApp {
         }
         ctx.request_repaint_after(Duration::from_millis(250));
     }
+}
+
+fn field_label(ui: &mut egui::Ui, palette: &Palette, label: &str) {
+    ui.label(
+        RichText::new(label)
+            .font(theme::semibold(14.0))
+            .color(palette.ink),
+    );
+}
+
+fn field_error(ui: &mut egui::Ui, palette: &Palette, message: &str) {
+    ui.label(
+        RichText::new(message)
+            .font(theme::regular(12.5))
+            .color(palette.rose),
+    );
+}
+
+fn rule_text_field(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    value: &mut String,
+    hint: &str,
+    width: f32,
+) -> Response {
+    let inner_width = (width - 18.0).max(60.0);
+    egui::Frame::new()
+        .fill(palette.faint)
+        .stroke(Stroke::new(1.0, palette.control_border))
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(value)
+                    .frame(egui::Frame::NONE)
+                    .font(theme::regular(14.0))
+                    .text_color(palette.ink)
+                    .hint_text(RichText::new(hint.to_owned()).color(palette.muted))
+                    .margin(Margin::same(0))
+                    .desired_width(inner_width),
+            )
+        })
+        .inner
 }
 
 fn page_heading(ui: &mut egui::Ui, palette: &Palette, title: &str, subtitle: &str) {

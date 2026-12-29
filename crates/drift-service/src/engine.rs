@@ -7,14 +7,15 @@ use std::time::{Duration, Instant};
 
 use chrono::Datelike;
 use drift_core::{
-    DuplicateLocation, DuplicateView, FileKind, FiledFile, HistoryEntry, InboxItem, RuleInput,
-    RuleMatch, RuleSet, RulesState, SuggestionView, TemplateContext, TrashedFile, WatchedFolder,
-    extension_of, is_ignored_name,
+    DuplicateLocation, DuplicateView, FileKind, FiledFile, HistoryEntry, InboxItem, Rule,
+    RuleDraft, RuleInput, RuleMatch, RuleMatchers, RuleSet, RulesState, SuggestionView,
+    TemplateContext, TrashedFile, WatchedFolder, extension_of, import_rules_toml, is_ignored_name,
+    validate_rule_draft,
 };
 use drift_platform::{
     FileSnapshot, ProbeError, ProbedFile, TrashOpError, hash_file, missing_dirs, move_no_replace,
     move_to_trash, now_ms, plan_unique_path, probe_file, remove_empty_dirs, restore_from_trash,
-    snapshot_regular_file, write_atomic,
+    snapshot_regular_file,
 };
 use drift_store::{
     BaselineFile, FILE_STATE_BASELINE, FILE_STATE_PENDING, FileMetadata, FileRow, NewFile,
@@ -26,9 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Change, Command, Message, ServiceError};
 
-/// How long to wait after the last change to `rules.toml` before re-reading it, so editors
-/// that write in several steps do not cause a burst of reloads.
-const RULES_RELOAD_DEBOUNCE: Duration = Duration::from_millis(250);
+const LEGACY_RULES_IMPORTED_META: &str = "legacy_rules_imported";
 /// Rule name recorded for manually chosen destinations. History hides it, and only manual
 /// filings can be turned into a rule.
 const MANUAL_RULE_NAME: &str = "Manual";
@@ -113,12 +112,11 @@ pub(crate) struct Engine {
     watcher: RecommendedWatcher,
     /// The current user's home directory, used to expand `{{home}}` in rules.
     home: PathBuf,
-    /// Path of the user-editable `rules.toml`. Its parent directory is watched for edits.
-    rules_path: PathBuf,
-    /// Last known good rule set. A broken edit keeps this active.
+    /// Path of the legacy `rules.toml`, read once during startup migration only.
+    legacy_rules_path: PathBuf,
+    /// Compiled rule set loaded from the database.
     rules: RuleSet,
     rules_error: Option<String>,
-    rules_reload_due: Option<Instant>,
     /// Folder id -> canonical root path. Includes folders that are currently missing on
     /// disk; events only arrive for folders whose OS watch succeeded.
     roots: HashMap<i64, PathBuf>,
@@ -338,23 +336,6 @@ fn probed_to_metadata(probed: ProbedFile) -> FileMetadata {
 
 // ── Learned-rule helpers ───────────────────────────────────────────────────
 
-/// Escapes a value for a TOML basic string.
-fn toml_escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            ch if ch.is_control() => out.push_str(&format!("\\u{:04X}", ch as u32)),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
 /// Builds a destination template for `dir`: `{{home}}/...` when it sits inside the home
 /// directory, otherwise an absolute path with `/` separators (valid on every platform).
 fn destination_template(dir: &Path, home: &Path) -> String {
@@ -365,27 +346,54 @@ fn destination_template(dir: &Path, home: &Path) -> String {
     }
 }
 
-/// Renders a new `[[rules]]` block matching an extension (or a kind for extensionless
-/// files) to a fixed destination template.
-fn render_learned_rule(
-    name: &str,
-    priority: i32,
-    ext: &str,
-    kind: FileKind,
-    destination: &str,
-) -> String {
-    let matcher = if ext.is_empty() {
-        format!("{{ kind = [\"{}\"] }}", kind.as_str())
+/// Picks a unique rule name based on the destination folder, falling back to the
+/// conditions when the destination has no usable folder segment.
+fn auto_rule_name(draft: &RuleDraft, existing: &HashSet<String>) -> String {
+    let folder_name = draft
+        .destination
+        .split(['/', '\\'])
+        .rev()
+        .map(str::trim)
+        .find(|part| {
+            !part.is_empty()
+                && !part.starts_with("{{")
+                && *part != "."
+                && *part != ".."
+                && *part != ":"
+        })
+        .filter(|part| *part != "~" && part.len() <= 40)
+        .map(str::to_owned);
+    let kind_or_type = if !draft.matchers.ext.is_empty() {
+        format!(
+            "{} files",
+            draft.matchers.ext.join(" + ").to_ascii_uppercase()
+        )
+    } else if !draft.matchers.kind.is_empty() {
+        match draft.matchers.kind.as_slice() {
+            [single] => capitalize_kind(*single),
+            kinds => format!("{} files", kinds.len()),
+        }
+    } else if let Some(contains) = &draft.matchers.name_contains {
+        format!("Name: {contains}")
     } else {
-        format!("{{ ext = [\"{}\"] }}", toml_escape(ext))
+        "Rule".to_owned()
     };
-    format!(
-        "\n[[rules]]\nname = \"{}\"\npriority = {}\nmatch = {}\ndestination = \"{}\"\n",
-        toml_escape(name),
-        priority,
-        matcher,
-        toml_escape(destination)
-    )
+    let base = folder_name.unwrap_or(kind_or_type);
+    let base = if base.trim().is_empty() {
+        "Rule".to_owned()
+    } else {
+        base.trim().to_owned()
+    };
+    if !existing.contains(&base.to_lowercase()) {
+        return base;
+    }
+    for number in 2..=9999u32 {
+        let candidate = format!("{base} {number}");
+        if !existing.contains(&candidate.to_lowercase()) {
+            return candidate;
+        }
+    }
+    format!("{base} {}", now_ms())
 }
 
 fn capitalize_kind(kind: FileKind) -> String {
@@ -414,10 +422,9 @@ impl Engine {
             on_change,
             watcher,
             home,
-            rules_path,
+            legacy_rules_path: rules_path,
             rules: RuleSet::empty(),
             rules_error: None,
-            rules_reload_due: None,
             roots: HashMap::new(),
             checks: HashMap::new(),
             paused,
@@ -436,12 +443,7 @@ impl Engine {
 
         loop {
             let next_checks = self.checks.values().map(Check::due).min();
-            let next_due = match (next_checks, self.rules_reload_due) {
-                (Some(checks_due), Some(rules_due)) => Some(checks_due.min(rules_due)),
-                (Some(due), None) | (None, Some(due)) => Some(due),
-                (None, None) => None,
-            };
-            let message = match next_due {
+            let message = match next_checks {
                 Some(due) => {
                     let now = Instant::now();
                     if due <= now {
@@ -475,16 +477,8 @@ impl Engine {
 
     fn startup(&mut self) -> Result<(), StoreError> {
         // Rules first so the initial inbox snapshot already carries suggestions.
-        self.reload_rules(false);
-        if let Some(rules_dir) = self.rules_path.parent().filter(|dir| dir.is_dir())
-            && let Err(err) = self.watcher.watch(rules_dir, RecursiveMode::NonRecursive)
-        {
-            tracing::warn!(
-                dir = %rules_dir.display(),
-                error = %err,
-                "could not watch the rules folder; hot reload may be unavailable (manual reload still works)"
-            );
-        }
+        self.import_legacy_rules();
+        self.refresh_rules_from_store();
 
         self.recover_pending_operations();
 
@@ -537,11 +531,31 @@ impl Engine {
                 let _ = reply.send(result);
             }
             Command::Rules { reply } => {
-                let _ = reply.send(Ok(self.rules_state()));
+                let _ = reply.send(self.rules_state());
             }
-            Command::ReloadRules { reply } => {
-                self.reload_rules(true);
-                let _ = reply.send(Ok(()));
+            Command::CreateRule { draft, reply } => {
+                let result = self.create_rule(draft);
+                let _ = reply.send(result);
+            }
+            Command::UpdateRule { id, draft, reply } => {
+                let result = self.update_rule(id, draft);
+                let _ = reply.send(result);
+            }
+            Command::DeleteRule { id, reply } => {
+                let result = self.delete_rule(id);
+                let _ = reply.send(result);
+            }
+            Command::MoveRule {
+                id,
+                direction,
+                reply,
+            } => {
+                let result = self.move_rule(id, direction);
+                let _ = reply.send(result);
+            }
+            Command::SetRuleEnabled { id, enabled, reply } => {
+                let result = self.set_rule_enabled(id, enabled);
+                let _ = reply.send(result);
             }
             Command::ApproveFile { id, reply } => {
                 let result = self.approve_file(id);
@@ -633,20 +647,12 @@ impl Engine {
             }
         }
 
-        // The config directory may already be watched for rule edits; reuse that watch.
-        let rules_dir_already_watched = self
-            .rules_path
-            .parent()
-            .is_some_and(|dir| paths_equal(dir, &canonical));
         if let Err(err) = self.watcher.watch(&canonical, RecursiveMode::NonRecursive) {
-            if !rules_dir_already_watched {
-                // Roll back so the UI never lists a folder that cannot be watched.
-                if let Err(cleanup_err) = self.store.delete_watched_folder(folder.id) {
-                    tracing::warn!(folder = %path, error = %cleanup_err, "could not roll back folder after watch failure");
-                }
-                return Err(ServiceError::Watch(err));
+            // Roll back so the UI never lists a folder that cannot be watched.
+            if let Err(cleanup_err) = self.store.delete_watched_folder(folder.id) {
+                tracing::warn!(folder = %path, error = %cleanup_err, "could not roll back folder after watch failure");
             }
-            tracing::debug!(folder = %path, error = %err, "reusing the existing watch on the rules folder");
+            return Err(ServiceError::Watch(err));
         }
         self.roots.insert(folder.id, canonical.clone());
 
@@ -671,18 +677,10 @@ impl Engine {
         if !self.store.delete_watched_folder(id)? {
             return Err(ServiceError::FolderNotFound { id });
         }
-        if let Some(root) = root {
-            if let Err(err) = self.watcher.unwatch(&root) {
-                tracing::debug!(folder = %root.display(), error = %err, "could not unwatch folder (it may already be gone)");
-            }
-            // If that folder was the config directory, restore the watch on it for
-            // `rules.toml` hot reload.
-            if let Some(rules_dir) = self.rules_path.parent()
-                && paths_equal(rules_dir, &root)
-                && let Err(err) = self.watcher.watch(rules_dir, RecursiveMode::NonRecursive)
-            {
-                tracing::warn!(dir = %rules_dir.display(), error = %err, "could not restore the rules folder watch");
-            }
+        if let Some(root) = root
+            && let Err(err) = self.watcher.unwatch(&root)
+        {
+            tracing::debug!(folder = %root.display(), error = %err, "could not unwatch folder (it may already be gone)");
         }
         self.checks.retain(|_, check| check.folder_id() != id);
         tracing::info!(folder_id = id, "stopped watching folder");
@@ -718,67 +716,192 @@ impl Engine {
         }
     }
 
-    /// Reads and compiles `rules.toml`. On any error the current (last known good) rule
-    /// set is returned together with the error message; a missing file is an empty set.
-    fn load_rules_candidate(&self) -> (RuleSet, Option<String>) {
-        match fs::read_to_string(&self.rules_path) {
-            Ok(text) => {
-                let parsed = RuleSet::parse(&text).and_then(|rules| {
-                    rules.validate_paths(&self.home)?;
-                    Ok(rules)
-                });
-                match parsed {
-                    Ok(rules) => (rules, None),
+    /// Imports legacy `rules.toml` once per database when the rules table is still empty.
+    /// The legacy file is left untouched. Errors become a non-blocking Rules warning.
+    fn import_legacy_rules(&mut self) {
+        if self
+            .store
+            .meta_value(LEGACY_RULES_IMPORTED_META)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1")
+        {
+            return;
+        }
+        let result = (|| -> Result<(), String> {
+            let existing = self
+                .store
+                .list_rules()
+                .map_err(|err| format!("Could not check rules table: {err}"))?;
+            if existing.is_empty() {
+                match fs::read_to_string(&self.legacy_rules_path) {
+                    Ok(source) => {
+                        let drafts = import_rules_toml(&source)
+                            .map_err(|err| format!("Couldn't import old rules.toml: {err}"))?;
+                        let validated = drafts
+                            .into_iter()
+                            .map(|draft| validate_rule_draft(draft, &self.home))
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|err| format!("Couldn't import old rules.toml: {err}"))?;
+                        if !validated.is_empty() {
+                            self.store
+                                .insert_imported_rules(&validated, now_ms())
+                                .map_err(|err| format!("Couldn't save imported rules: {err}"))?;
+                            tracing::info!(
+                                count = validated.len(),
+                                "imported legacy rules.toml rules"
+                            );
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                     Err(err) => {
-                        tracing::warn!(
-                            path = %self.rules_path.display(),
-                            error = %err,
-                            "rules.toml has a problem; keeping the previous rules"
-                        );
-                        (self.rules.clone(), Some(err.to_string()))
+                        return Err(format!("Couldn't read old rules.toml: {err}"));
                     }
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => (RuleSet::empty(), None),
-            Err(err) => {
-                tracing::warn!(
-                    path = %self.rules_path.display(),
-                    error = %err,
-                    "could not read rules.toml; keeping the previous rules"
-                );
-                (
-                    self.rules.clone(),
-                    Some(format!("Could not read rules.toml: {err}")),
-                )
+            Ok(())
+        })();
+        if let Err(message) = result {
+            tracing::warn!(error = %message, "legacy rules import failed");
+            self.rules_error = Some(message);
+        }
+        if let Err(err) = self.store.set_meta_value(LEGACY_RULES_IMPORTED_META, "1") {
+            tracing::warn!(error = %err, "could not record legacy rules migration");
+            if self.rules_error.is_none() {
+                self.rules_error = Some(format!("Could not record rules migration: {err}"));
             }
         }
     }
 
-    /// Re-reads the rules file. When `emit` is set and the active set or error changed,
-    /// publishes the new rules state and a refreshed inbox (suggestions may differ).
-    fn reload_rules(&mut self, emit: bool) {
-        let (rules, error) = self.load_rules_candidate();
-        let changed = error != self.rules_error || rules.summaries() != self.rules.summaries();
-        if error.is_none() {
-            tracing::info!(rules = rules.len(), path = %self.rules_path.display(), "rules loaded");
-        }
-        self.rules = rules;
-        self.rules_error = error;
-        if emit && changed {
-            self.push_change(true, false, true, false);
+    /// Recompiles the rule set from the database. Keeps any existing `rules_error` warning
+    /// (such as a failed legacy import) so the Rules view can display it.
+    fn refresh_rules_from_store(&mut self) {
+        match self.store.list_rules() {
+            Ok(rules) => match RuleSet::from_rules(&rules).and_then(|set| {
+                set.validate_paths(&self.home)?;
+                Ok(set)
+            }) {
+                Ok(rules) => {
+                    self.rules = rules;
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "stored rules could not be loaded");
+                    self.rules_error = Some(err.to_string());
+                }
+            },
+            Err(err) => {
+                tracing::warn!(error = %err, "could not read rules from database");
+                self.rules_error = Some(format!("Could not load rules: {err}"));
+            }
         }
     }
 
-    fn rules_state(&self) -> RulesState {
-        RulesState {
-            path: self.rules_path.display().to_string(),
-            rules: self.rules.summaries(),
+    /// Applies a successful rule mutation: recompiles, clears old warnings, and notifies
+    /// the UI with a refreshed rules state and refreshed inbox suggestions.
+    fn after_rule_change(&mut self) -> Result<(), ServiceError> {
+        self.rules_error = None;
+        let rules = self.store.list_rules()?;
+        let compiled = RuleSet::from_rules(&rules)
+            .and_then(|set| {
+                set.validate_paths(&self.home)?;
+                Ok(set)
+            })
+            .map_err(|err| ServiceError::InvalidRule(err.to_string()))?;
+        self.rules = compiled;
+        self.push_change(true, false, true, false);
+        Ok(())
+    }
+
+    fn prepare_rule_draft(
+        &self,
+        mut draft: RuleDraft,
+        exclude_id: Option<i64>,
+    ) -> Result<RuleDraft, ServiceError> {
+        let existing = self.store.list_rules()?;
+        let names: HashSet<String> = existing
+            .iter()
+            .filter(|rule| Some(rule.id) != exclude_id)
+            .map(|rule| rule.name.to_lowercase())
+            .collect();
+        if draft.name.trim().is_empty() {
+            draft.name = auto_rule_name(&draft, &names);
+        }
+        let draft = validate_rule_draft(draft, &self.home)
+            .map_err(|err| ServiceError::InvalidRule(err.to_string()))?;
+        if names.contains(&draft.name.to_lowercase()) {
+            return Err(ServiceError::InvalidRule(
+                "A rule with this name already exists".to_owned(),
+            ));
+        }
+        Ok(draft)
+    }
+
+    fn create_rule(&mut self, draft: RuleDraft) -> Result<Rule, ServiceError> {
+        let draft = self.prepare_rule_draft(draft, None)?;
+        let rule = match self.store.insert_rule(&draft, false, now_ms()) {
+            Ok(rule) => rule,
+            Err(StoreError::RuleNameTaken { .. }) => {
+                return Err(ServiceError::InvalidRule(
+                    "A rule with this name already exists".to_owned(),
+                ));
+            }
+            Err(err) => return Err(ServiceError::Store(err)),
+        };
+        tracing::info!(rule = %rule.name, id = rule.id, "created rule");
+        self.after_rule_change()?;
+        Ok(rule)
+    }
+
+    fn update_rule(&mut self, id: i64, draft: RuleDraft) -> Result<Rule, ServiceError> {
+        let draft = self.prepare_rule_draft(draft, Some(id))?;
+        let rule = match self.store.update_rule(id, &draft, now_ms()) {
+            Ok(Some(rule)) => rule,
+            Ok(None) => return Err(ServiceError::RuleNotFound { id }),
+            Err(StoreError::RuleNameTaken { .. }) => {
+                return Err(ServiceError::InvalidRule(
+                    "A rule with this name already exists".to_owned(),
+                ));
+            }
+            Err(err) => return Err(ServiceError::Store(err)),
+        };
+        tracing::info!(rule = %rule.name, id = rule.id, "updated rule");
+        self.after_rule_change()?;
+        Ok(rule)
+    }
+
+    fn delete_rule(&mut self, id: i64) -> Result<(), ServiceError> {
+        if !self.store.delete_rule(id)? {
+            return Err(ServiceError::RuleNotFound { id });
+        }
+        tracing::info!(rule_id = id, "deleted rule");
+        self.after_rule_change()?;
+        Ok(())
+    }
+
+    fn move_rule(&mut self, id: i64, direction: i32) -> Result<(), ServiceError> {
+        if self.store.move_rule(id, direction)?.is_none() {
+            return Err(ServiceError::RuleNotFound { id });
+        }
+        self.after_rule_change()?;
+        Ok(())
+    }
+
+    fn set_rule_enabled(&mut self, id: i64, enabled: bool) -> Result<(), ServiceError> {
+        if !self.store.set_rule_enabled(id, enabled, now_ms())? {
+            return Err(ServiceError::RuleNotFound { id });
+        }
+        tracing::info!(rule_id = id, enabled, "changed rule enabled state");
+        self.after_rule_change()?;
+        Ok(())
+    }
+
+    fn rules_state(&self) -> Result<RulesState, ServiceError> {
+        let rules = self.store.list_rules()?;
+        Ok(RulesState {
+            rules,
             error: self.rules_error.clone(),
-        }
-    }
-
-    fn is_rules_path(&self, path: &Path) -> bool {
-        paths_equal(path, &self.rules_path)
+        })
     }
 
     // ── Suggestions & duplicates ────────────────────────────────────────────
@@ -1541,8 +1664,9 @@ impl Engine {
         }
     }
 
-    /// Turns a manual filing into a persistent rule appended to `rules.toml`, matching
-    /// the file's extension (or kind, for extensionless files) to the chosen folder.
+    /// Turns a manual filing into a persistent rule added at the top of the list,
+    /// matching the file's extension (or kind, for extensionless files) to the chosen
+    /// folder.
     fn learn_rule_from_operation(&mut self, operation_id: i64) -> Result<String, ServiceError> {
         let Some(operation) = self.store.operation_by_id(operation_id)? else {
             return Err(ServiceError::NotManualMove);
@@ -1564,9 +1688,9 @@ impl Engine {
         let destination = destination_template(&destination_dir, &self.home);
 
         let existing_names: HashSet<String> = self
-            .rules
-            .summaries()
-            .iter()
+            .store
+            .list_rules()?
+            .into_iter()
             .map(|rule| rule.name.to_lowercase())
             .collect();
         let base_name = if payload.ext.is_empty() {
@@ -1584,57 +1708,37 @@ impl Engine {
                 }
             }
         }
-        let max_priority = self
-            .rules
-            .summaries()
-            .iter()
-            .map(|rule| rule.priority)
-            .max()
-            .unwrap_or(0);
-        let priority = max_priority.max(0).saturating_add(10);
-        let snippet = render_learned_rule(
-            &rule_name,
-            priority,
-            &payload.ext,
-            payload.kind,
-            &destination,
-        );
-
-        let existing = match fs::read_to_string(&self.rules_path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
-            Err(err) => {
-                return Err(ServiceError::RulesWrite(format!(
-                    "could not read rules.toml: {err}"
-                )));
+        let matchers = if payload.ext.is_empty() {
+            RuleMatchers {
+                kind: vec![payload.kind],
+                ..RuleMatchers::default()
+            }
+        } else {
+            RuleMatchers {
+                ext: vec![payload.ext.to_ascii_lowercase()],
+                ..RuleMatchers::default()
             }
         };
-        let mut combined = existing;
-        if !combined.is_empty() && !combined.ends_with('\n') {
-            combined.push('\n');
-        }
-        combined.push_str(&snippet);
-
-        // Validate the whole file before touching disk so a broken existing file or a
-        // tricky destination name never results in a half-learned rule.
-        RuleSet::parse(&combined)
-            .and_then(|rules| {
-                rules.validate_paths(&self.home)?;
-                Ok(rules)
-            })
-            .map_err(|err| ServiceError::RulesWrite(err.to_string()))?;
-        write_atomic(&self.rules_path, combined.as_bytes()).map_err(|err| {
-            ServiceError::RulesWrite(format!("could not write rules.toml: {err}"))
-        })?;
+        let draft = validate_rule_draft(
+            RuleDraft {
+                name: rule_name,
+                enabled: true,
+                destination: destination.clone(),
+                filename: None,
+                matchers,
+            },
+            &self.home,
+        )
+        .map_err(|err| ServiceError::InvalidRule(err.to_string()))?;
+        let rule = self.store.insert_rule(&draft, true, now_ms())?;
 
         tracing::info!(
-            rule = %rule_name,
-            priority,
+            rule = %rule.name,
             destination = %destination,
             "learned a rule from a manual filing"
         );
-        self.reload_rules(true);
-        Ok(rule_name)
+        self.after_rule_change()?;
+        Ok(rule.name)
     }
 
     // ── History & recovery ──────────────────────────────────────────────────
@@ -2004,14 +2108,11 @@ impl Engine {
             return;
         }
         let now = Instant::now();
+        if self.paused {
+            return;
+        }
         for path in event.paths {
-            if self.is_rules_path(&path) {
-                // Rules reload even while paused: the Rules view and existing suggestions
-                // should reflect edits right away.
-                self.rules_reload_due = Some(now + RULES_RELOAD_DEBOUNCE);
-            } else if !self.paused {
-                self.handle_path_changed(&path, now);
-            }
+            self.handle_path_changed(&path, now);
         }
     }
 
@@ -2138,10 +2239,6 @@ impl Engine {
     // ── Timers & due checks ─────────────────────────────────────────────────
 
     fn process_timers(&mut self, now: Instant) {
-        if self.rules_reload_due.is_some_and(|due| due <= now) {
-            self.rules_reload_due = None;
-            self.reload_rules(true);
-        }
         self.process_due_checks(now);
     }
 
@@ -2357,7 +2454,16 @@ impl Engine {
         };
 
         let rules_state = if rules {
-            Some(self.rules_state())
+            Some(match self.rules_state() {
+                Ok(state) => state,
+                Err(err) => {
+                    tracing::error!(error = %err, "could not list rules for notification");
+                    RulesState {
+                        rules: Vec::new(),
+                        error: Some(err.to_string()),
+                    }
+                }
+            })
         } else {
             None
         };
@@ -2410,41 +2516,29 @@ mod tests {
     }
 
     #[test]
-    fn learned_rules_render_valid_toml_that_parses() {
-        let snippet = render_learned_rule(
-            "TXT files",
-            110,
-            "txt",
-            FileKind::Document,
-            "{{home}}/Notes \"quoted\"",
-        );
-        let rules = RuleSet::parse(&snippet).unwrap();
-        let summaries = rules.summaries();
-        assert_eq!(summaries.len(), 1);
-        assert_eq!(summaries[0].name, "TXT files");
-        assert_eq!(summaries[0].priority, 110);
-        assert_eq!(summaries[0].description, "extension: txt");
-        assert_eq!(summaries[0].destination, "{{home}}/Notes \"quoted\"");
+    fn auto_rule_names_use_folder_then_conditions_and_suffix_duplicates() {
+        let mut draft = RuleDraft {
+            name: String::new(),
+            enabled: true,
+            destination: "{{home}}/Documents/Notes".to_owned(),
+            filename: None,
+            matchers: RuleMatchers {
+                ext: vec!["txt".to_owned()],
+                ..RuleMatchers::default()
+            },
+        };
+        let existing = HashSet::new();
+        assert_eq!(auto_rule_name(&draft, &existing), "Notes");
 
-        let kind_snippet =
-            render_learned_rule("Image files", 10, "", FileKind::Image, "{{home}}/Pics");
-        let rules = RuleSet::parse(&kind_snippet).unwrap();
-        assert_eq!(rules.summaries()[0].description, "kind: image");
-    }
+        draft.destination = "{{home}}/{{year}}".to_owned();
+        assert_eq!(auto_rule_name(&draft, &existing), "TXT files");
 
-    #[test]
-    fn escaped_values_survive_a_round_trip_through_toml() {
-        let snippet = render_learned_rule(
-            "Odd \"name\"",
-            10,
-            "txt",
-            FileKind::Document,
-            "/tmp/with \"quotes\" and \\backslash",
-        );
-        let rules = RuleSet::parse(&snippet).unwrap();
-        let summary = &rules.summaries()[0];
-        assert_eq!(summary.name, "Odd \"name\"");
-        assert_eq!(summary.destination, "/tmp/with \"quotes\" and \\backslash");
+        let existing: HashSet<String> = ["txt files".to_owned()].into_iter().collect();
+        assert_eq!(auto_rule_name(&draft, &existing), "TXT files 2");
+
+        draft.matchers.ext.clear();
+        draft.matchers.kind = vec![FileKind::Image];
+        assert_eq!(auto_rule_name(&draft, &existing), "Image files");
     }
 
     #[test]

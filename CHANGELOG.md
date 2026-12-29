@@ -2,6 +2,28 @@
 
 All notable changes to Drift are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-29
+
+### Added
+
+- **UI-first Rules**: manage rules directly in the Rules tab with rule cards, an enabled switch, **Up** / **Down** ordering (list order is priority, first match wins), **Edit**, **Delete** with confirmation, and **New rule**.
+- **Visual rule editor**: optional auto-generated name, file type (Any, multi-select Kinds, or specific Extensions), case-insensitive **Name contains**, destination folder picker with optional `{{year}}` subfolder, and a live plain-language preview with the number of matching Inbox files.
+- **Advanced rule options**: regex and glob name matching, minimum/maximum size, filename rename template, and raw destination template, with inline validation.
+- **Rules in SQLite**: rules are stored in the `drift.db` `rules` table and recompile immediately on every change, refreshing pending Inbox suggestions.
+- **One-time legacy import**: an existing `rules.toml` is imported on first launch into an empty rules list, preserving priority order, conditions, and templates; the old file is left untouched and any import problem appears as a non-blocking Rules warning.
+- Unit/store/service tests for structured rules, `name_contains`, ordering, CRUD, per-database import-once behavior, and learned rules.
+
+### Changed
+
+- Learned **Always** rules use the same database rule path and are inserted at the top of the list so they win; names keep numeric suffixes such as `TXT files 2`.
+- Rule mutations re-evaluate pending Inbox suggestions immediately, including while watching is paused.
+- Fresh installations start with no rules; create the first rule in the Rules tab.
+- Rules UI no longer displays a `rules.toml` path or Edit/Reveal/Reload buttons; the config directory is no longer watched for rule edits.
+
+### Removed
+
+- Runtime `rules.toml` hot reload, file watcher, starter rules file, and TOML rule-editing UI/backend paths.
+
 ## [0.1.2] - 2026-12-29
 
 ### Fixed

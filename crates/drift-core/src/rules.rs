@@ -3,65 +3,76 @@ use std::fmt;
 use std::path::Path;
 
 use globset::{GlobBuilder, GlobMatcher};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::files::FileKind;
 
-/// Starter contents written to `rules.toml` on first run (or when opening the rules file).
-/// It parses cleanly; edits are hot-reloaded by the watcher engine.
-pub const STARTER_RULES_TOML: &str = r##"# Drift rules — every finished file in your watched folders is checked against these
-# rules. The first match wins: higher `priority` first, ties broken by the order in
-# this file. Nothing moves without your approval.
-#
-# Matchers (everything listed in `match` must apply):
-#   ext        = ["pdf", "docx"]              file extension, case-insensitive
-#   kind       = ["image", "archive"]         image, document, archive, installer,
-#                                             audio, video, code, other
-#   name_regex = "(?i)invoice|receipt"        regular expression on the whole name
-#   name_glob  = "Screen*shot*"               glob on the whole name, case-insensitive
-#   size_min   = "500 KB"                     minimum size (B, KB, MB, GB, TB)
-#   size_max   = "2 GB"                       maximum size
-#
-# Placeholders:
-#   destination: {{home}}, {{year}}, {{month}}, {{day}}
-#   filename:    {{stem}}, {{ext}}, {{rule}}, {{year}}, {{month}}, {{day}}
-#                (omit `filename` to keep the original name)
-#
-# Changes apply automatically when you save this file. If it contains a mistake,
-# Drift keeps using the previous rules and shows the problem in its Rules view.
-
-[[rules]]
-name = "Invoices"
-priority = 100
-match = { ext = ["pdf"], name_regex = "(?i)invoice|receipt" }
-destination = "{{home}}/Documents/Finance/{{year}}"
-
-[[rules]]
-name = "Screenshots"
-priority = 50
-match = { kind = ["image"], name_glob = "Screen*shot*" }
-destination = "{{home}}/Pictures/Screenshots"
-
-[[rules]]
-name = "Installers"
-priority = 50
-match = { kind = ["installer"] }
-destination = "{{home}}/Downloads/Installers"
-
-[[rules]]
-name = "Archives"
-priority = 10
-match = { kind = ["archive"] }
-destination = "{{home}}/Downloads/Archives"
-"##;
-
-/// A rules file that could not be parsed or validated. The message is written for the
-/// person editing `rules.toml` and is shown verbatim in the Rules view.
+/// A legacy rules file or rule draft that could not be parsed or validated. The message is
+/// written for the person editing a rule and is shown in the Rules view.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("{0}")]
 pub struct RuleSetError(pub String);
+
+/// Structured matcher configuration stored with a rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleMatchers {
+    #[serde(default)]
+    pub ext: Vec<String>,
+    #[serde(default)]
+    pub kind: Vec<FileKind>,
+    #[serde(default)]
+    pub name_contains: Option<String>,
+    #[serde(default)]
+    pub name_regex: Option<String>,
+    #[serde(default)]
+    pub name_glob: Option<String>,
+    #[serde(default)]
+    pub size_min: Option<u64>,
+    #[serde(default)]
+    pub size_max: Option<u64>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Editable fields submitted from the Rules UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleDraft {
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub destination: String,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub matchers: RuleMatchers,
+}
+
+/// One persisted rule, returned in evaluation order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Rule {
+    pub id: i64,
+    pub name: String,
+    pub enabled: bool,
+    pub destination: String,
+    pub filename: Option<String>,
+    pub matchers: RuleMatchers,
+}
+
+/// What the Rules view renders: the persisted rules in evaluation order and an optional
+/// legacy-import or database load warning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RulesState {
+    pub rules: Vec<Rule>,
+    pub error: Option<String>,
+}
 
 /// Display summary of one active rule, in evaluation order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,21 +82,10 @@ pub struct RuleSummary {
     pub priority: i32,
     /// Human-readable description of the matchers, e.g. `extension: pdf · name matches /(?i)invoice/`.
     pub description: String,
-    /// The destination template exactly as written in `rules.toml`.
+    /// The destination template exactly as written.
     pub destination: String,
     /// The filename template as written, when one is set.
     pub filename: Option<String>,
-}
-
-/// What the Rules view renders: the active rule set and the last load error, if any.
-/// When `error` is set, `rules` still holds the last known good set.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RulesState {
-    /// Full path of the rules file on disk.
-    pub path: String,
-    pub rules: Vec<RuleSummary>,
-    pub error: Option<String>,
 }
 
 /// The fields of a file that matchers look at.
@@ -144,6 +144,28 @@ impl RuleSet {
         Self::from_raw(raw)
     }
 
+    /// Compiles persisted rules in their stored evaluation order. Disabled rules are skipped.
+    pub fn from_rules(rules: &[Rule]) -> Result<Self, RuleSetError> {
+        let total = rules.len();
+        let mut compiled = Vec::new();
+        for (index, rule) in rules.iter().enumerate() {
+            if !rule.enabled {
+                continue;
+            }
+            let priority = i32::try_from(total - index).unwrap_or(0);
+            let compiled_rule = compile_parts(
+                rule.name.clone(),
+                rule.matchers.clone(),
+                &rule.destination,
+                rule.filename.clone(),
+                priority,
+            )
+            .map_err(|message| RuleSetError(format!("rule `{}`: {message}", rule.name)))?;
+            compiled.push(compiled_rule);
+        }
+        Ok(Self { rules: compiled })
+    }
+
     fn from_raw(raw: RawFile) -> Result<Self, RuleSetError> {
         let mut rules = Vec::with_capacity(raw.rules.len());
         let mut names: HashSet<String> = HashSet::new();
@@ -154,8 +176,19 @@ impl RuleSet {
             } else {
                 format!("rule #{} (`{display_name}`)", index + 1)
             };
-            let compiled = compile_rule(raw_rule)
+            let priority = raw_rule.priority;
+            let matchers = raw_rule
+                .r#match
+                .into_matchers()
                 .map_err(|message| RuleSetError(format!("{label}: {message}")))?;
+            let compiled = compile_parts(
+                raw_rule.name,
+                matchers,
+                &raw_rule.destination,
+                raw_rule.filename,
+                priority,
+            )
+            .map_err(|message| RuleSetError(format!("{label}: {message}")))?;
             if !names.insert(compiled.name.to_lowercase()) {
                 return Err(RuleSetError(format!(
                     "{label}: duplicate rule name `{}`",
@@ -328,14 +361,147 @@ struct CompiledRule {
 struct Matchers {
     exts: Option<Vec<String>>,
     kinds: Option<Vec<FileKind>>,
+    name_contains: Option<Regex>,
     name_regex: Option<Regex>,
     name_glob: Option<(String, GlobMatcher)>,
     size_min: Option<u64>,
     size_max: Option<u64>,
 }
 
-fn compile_rule(raw: RawRule) -> Result<CompiledRule, String> {
-    let name = raw.name.trim().to_owned();
+impl RawMatch {
+    fn into_matchers(self) -> Result<RuleMatchers, String> {
+        let ext = match self.ext {
+            Some(list) if list.is_empty() => {
+                return Err("ext must list at least one extension".to_owned());
+            }
+            Some(list) => list,
+            None => Vec::new(),
+        };
+        let kind = match self.kind {
+            Some(list) if list.is_empty() => {
+                return Err("kind must list at least one kind".to_owned());
+            }
+            Some(list) => {
+                let mut kinds = Vec::new();
+                for entry in list {
+                    let token = entry.trim().to_ascii_lowercase();
+                    let kind = FileKind::parse(&token).ok_or_else(|| {
+                        format!(
+                            "unknown kind `{entry}` (expected image, document, archive, installer, audio, video, code, or other)"
+                        )
+                    })?;
+                    if !kinds.contains(&kind) {
+                        kinds.push(kind);
+                    }
+                }
+                kinds
+            }
+            None => Vec::new(),
+        };
+        let size_min = self.size_min.as_ref().map(parse_size).transpose()?;
+        let size_max = self.size_max.as_ref().map(parse_size).transpose()?;
+        normalized_matchers(&RuleMatchers {
+            ext,
+            kind,
+            name_contains: None,
+            name_regex: self.name_regex,
+            name_glob: self.name_glob,
+            size_min,
+            size_max,
+        })
+    }
+}
+
+impl RuleMatchers {
+    fn validate_and_normalize(&self) -> Result<Self, String> {
+        normalized_matchers(self)
+    }
+}
+
+fn normalized_matchers(raw: &RuleMatchers) -> Result<RuleMatchers, String> {
+    let mut exts: Vec<String> = Vec::new();
+    for entry in &raw.ext {
+        let ext = entry.trim().trim_start_matches('.').to_ascii_lowercase();
+        if ext.is_empty()
+            || ext.contains('.')
+            || ext.contains('/')
+            || ext.contains('\\')
+            || ext.chars().any(char::is_whitespace)
+        {
+            return Err(format!(
+                "invalid extension `{entry}`: use a single extension such as \"pdf\""
+            ));
+        }
+        if !exts.contains(&ext) {
+            exts.push(ext);
+        }
+    }
+    let mut kinds: Vec<FileKind> = Vec::new();
+    for kind in &raw.kind {
+        if !kinds.contains(kind) {
+            kinds.push(*kind);
+        }
+    }
+    let name_contains = raw
+        .name_contains
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    let name_regex = match raw.name_regex.as_deref() {
+        Some("") => {
+            return Err("name_regex cannot be empty".to_owned());
+        }
+        Some(pattern) => {
+            Regex::new(pattern).map_err(|err| format!("invalid name_regex: {err}"))?;
+            Some(pattern.to_owned())
+        }
+        None => None,
+    };
+    let name_glob = match raw.name_glob.as_deref() {
+        Some(pattern) if pattern.trim().is_empty() => {
+            return Err("name_glob cannot be empty".to_owned());
+        }
+        Some(pattern) => {
+            GlobBuilder::new(pattern)
+                .case_insensitive(true)
+                .build()
+                .map_err(|err| format!("invalid name_glob: {err}"))?;
+            Some(pattern.to_owned())
+        }
+        None => None,
+    };
+    if let (Some(min), Some(max)) = (raw.size_min, raw.size_max)
+        && min > max
+    {
+        return Err("size_min cannot be greater than size_max".to_owned());
+    }
+    let has_any = !exts.is_empty()
+        || !kinds.is_empty()
+        || name_contains.is_some()
+        || name_regex.is_some()
+        || name_glob.is_some()
+        || raw.size_min.is_some()
+        || raw.size_max.is_some();
+    if !has_any {
+        return Err(
+            "match must set at least one of ext, kind, name_contains, name_regex, name_glob, size_min, or size_max"
+                .to_owned(),
+        );
+    }
+    Ok(RuleMatchers {
+        ext: exts,
+        kind: kinds,
+        name_contains,
+        name_regex,
+        name_glob,
+        size_min: raw.size_min,
+        size_max: raw.size_max,
+    })
+}
+
+fn validate_rule_name(name: &str) -> Result<String, String> {
+    let name = name.trim().to_owned();
     if name.is_empty() {
         return Err("name cannot be empty".to_owned());
     }
@@ -345,18 +511,27 @@ fn compile_rule(raw: RawRule) -> Result<CompiledRule, String> {
     {
         return Err("name cannot contain path separators or control characters".to_owned());
     }
+    Ok(name)
+}
 
-    let matchers = Matchers::compile(&raw.r#match)?;
-
-    let destination = Template::parse(&raw.destination, TemplateSlot::Destination)?;
+fn compile_parts(
+    name: String,
+    matchers: RuleMatchers,
+    destination: &str,
+    filename: Option<String>,
+    priority: i32,
+) -> Result<CompiledRule, String> {
+    let name = validate_rule_name(&name)?;
+    let matchers = matchers.validate_and_normalize()?;
+    let compiled_matchers = Matchers::from_normalized(matchers)?;
+    let destination = Template::parse(destination, TemplateSlot::Destination)?;
     if !destination.starts_absolute() {
         return Err(
             "destination must be an absolute path or start with {{home}} (for example \"{{home}}/Documents\")"
                 .to_owned(),
         );
     }
-
-    let filename = match raw.filename {
+    let filename = match filename {
         Some(source) => {
             let template = Template::parse(&source, TemplateSlot::Filename)?;
             if template.is_effectively_empty() {
@@ -366,119 +541,131 @@ fn compile_rule(raw: RawRule) -> Result<CompiledRule, String> {
         }
         None => None,
     };
-
     Ok(CompiledRule {
         name,
-        priority: raw.priority,
-        matchers,
+        priority,
+        matchers: compiled_matchers,
         destination,
         filename,
     })
 }
 
+/// Normalizes and validates an editable rule draft without requiring a home directory.
+pub fn normalize_rule_draft(draft: RuleDraft) -> Result<RuleDraft, RuleSetError> {
+    let name = validate_rule_name(&draft.name).map_err(RuleSetError)?;
+    let matchers = draft
+        .matchers
+        .validate_and_normalize()
+        .map_err(RuleSetError)?;
+    let filename = draft
+        .filename
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    compile_parts(
+        name.clone(),
+        matchers.clone(),
+        &draft.destination,
+        filename.clone(),
+        0,
+    )
+    .map_err(RuleSetError)?;
+    Ok(RuleDraft {
+        name,
+        enabled: draft.enabled,
+        destination: draft.destination,
+        filename,
+        matchers,
+    })
+}
+
+/// Normalizes and validates a draft including destination resolution against `home`.
+pub fn validate_rule_draft(draft: RuleDraft, home: &Path) -> Result<RuleDraft, RuleSetError> {
+    let normalized = normalize_rule_draft(draft)?;
+    let rule = Rule {
+        id: 0,
+        name: normalized.name.clone(),
+        enabled: true,
+        destination: normalized.destination.clone(),
+        filename: normalized.filename.clone(),
+        matchers: normalized.matchers.clone(),
+    };
+    let rules = RuleSet::from_rules(&[rule])?;
+    rules.validate_paths(home)?;
+    Ok(normalized)
+}
+
+/// Imports rules from a legacy `rules.toml` document into ordered drafts. Priority and
+/// declaration order become list order; template repeat collections are preserved.
+pub fn import_rules_toml(source: &str) -> Result<Vec<RuleDraft>, RuleSetError> {
+    let raw: RawFile = toml::from_str(source)
+        .map_err(|err| RuleSetError(format!("rules.toml is not valid: {err}")))?;
+    let mut drafts: Vec<(i32, RuleDraft)> = Vec::with_capacity(raw.rules.len());
+    let mut names: HashSet<String> = HashSet::new();
+    for (index, raw_rule) in raw.rules.into_iter().enumerate() {
+        let display_name = raw_rule.name.trim().to_owned();
+        let label = if display_name.is_empty() {
+            format!("rule #{}", index + 1)
+        } else {
+            format!("rule #{} (`{display_name}`)", index + 1)
+        };
+        let priority = raw_rule.priority;
+        let matchers = raw_rule
+            .r#match
+            .into_matchers()
+            .map_err(|message| RuleSetError(format!("{label}: {message}")))?;
+        let draft = normalize_rule_draft(RuleDraft {
+            name: raw_rule.name,
+            enabled: true,
+            destination: raw_rule.destination,
+            filename: raw_rule.filename,
+            matchers,
+        })
+        .map_err(|err| RuleSetError(format!("{label}: {err}")))?;
+        if !names.insert(draft.name.to_lowercase()) {
+            return Err(RuleSetError(format!(
+                "{label}: duplicate rule name `{}`",
+                draft.name
+            )));
+        }
+        drafts.push((priority, draft));
+    }
+    drafts.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
+    Ok(drafts.into_iter().map(|(_, draft)| draft).collect())
+}
+
 impl Matchers {
-    fn compile(raw: &RawMatch) -> Result<Self, String> {
-        let exts = match &raw.ext {
-            Some(list) => {
-                if list.is_empty() {
-                    return Err("ext must list at least one extension".to_owned());
-                }
-                let mut out: Vec<String> = Vec::new();
-                for entry in list {
-                    let ext = entry.trim().trim_start_matches('.').to_ascii_lowercase();
-                    if ext.is_empty()
-                        || ext.contains('.')
-                        || ext.contains('/')
-                        || ext.contains('\\')
-                        || ext.chars().any(char::is_whitespace)
-                    {
-                        return Err(format!(
-                            "invalid extension `{entry}`: use a single extension such as \"pdf\""
-                        ));
-                    }
-                    if !out.contains(&ext) {
-                        out.push(ext);
-                    }
-                }
-                Some(out)
-            }
+    fn from_normalized(raw: RuleMatchers) -> Result<Self, String> {
+        let name_contains = match raw.name_contains {
+            Some(text) => Some(
+                RegexBuilder::new(&regex::escape(&text))
+                    .case_insensitive(true)
+                    .build()
+                    .map_err(|err| format!("invalid name filter: {err}"))?,
+            ),
             None => None,
         };
-
-        let kinds = match &raw.kind {
-            Some(list) => {
-                if list.is_empty() {
-                    return Err("kind must list at least one kind".to_owned());
-                }
-                let mut out: Vec<FileKind> = Vec::new();
-                for entry in list {
-                    let token = entry.trim().to_ascii_lowercase();
-                    let kind = FileKind::parse(&token).ok_or_else(|| {
-                        format!(
-                            "unknown kind `{entry}` (expected image, document, archive, installer, audio, video, code, or other)"
-                        )
-                    })?;
-                    if !out.contains(&kind) {
-                        out.push(kind);
-                    }
-                }
-                Some(out)
-            }
-            None => None,
-        };
-
-        let name_regex = match &raw.name_regex {
-            Some(pattern) => {
-                if pattern.is_empty() {
-                    return Err("name_regex cannot be empty".to_owned());
-                }
-                Some(Regex::new(pattern).map_err(|err| format!("invalid name_regex: {err}"))?)
-            }
-            None => None,
-        };
-
-        let name_glob = match &raw.name_glob {
-            Some(pattern) => {
-                if pattern.trim().is_empty() {
-                    return Err("name_glob cannot be empty".to_owned());
-                }
-                let glob = GlobBuilder::new(pattern)
+        let name_regex = raw
+            .name_regex
+            .map(|pattern| Regex::new(&pattern).map_err(|err| format!("invalid name_regex: {err}")))
+            .transpose()?;
+        let name_glob = raw
+            .name_glob
+            .map(|pattern| {
+                let glob = GlobBuilder::new(&pattern)
                     .case_insensitive(true)
                     .build()
                     .map_err(|err| format!("invalid name_glob: {err}"))?;
-                Some((pattern.clone(), glob.compile_matcher()))
-            }
-            None => None,
-        };
-
-        let size_min = raw.size_min.as_ref().map(parse_size).transpose()?;
-        let size_max = raw.size_max.as_ref().map(parse_size).transpose()?;
-        if let (Some(min), Some(max)) = (size_min, size_max)
-            && min > max
-        {
-            return Err("size_min cannot be greater than size_max".to_owned());
-        }
-
-        let has_any = exts.is_some()
-            || kinds.is_some()
-            || name_regex.is_some()
-            || name_glob.is_some()
-            || size_min.is_some()
-            || size_max.is_some();
-        if !has_any {
-            return Err(
-                "match must set at least one of ext, kind, name_regex, name_glob, size_min, or size_max"
-                    .to_owned(),
-            );
-        }
-
+                Ok::<_, String>((pattern, glob.compile_matcher()))
+            })
+            .transpose()?;
         Ok(Self {
-            exts,
-            kinds,
+            exts: (!raw.ext.is_empty()).then_some(raw.ext),
+            kinds: (!raw.kind.is_empty()).then_some(raw.kind),
+            name_contains,
             name_regex,
             name_glob,
-            size_min,
-            size_max,
+            size_min: raw.size_min,
+            size_max: raw.size_max,
         })
     }
 
@@ -490,6 +677,11 @@ impl Matchers {
         }
         if let Some(kinds) = &self.kinds
             && !kinds.contains(&input.kind)
+        {
+            return false;
+        }
+        if let Some(contains) = &self.name_contains
+            && !contains.is_match(input.name)
         {
             return false;
         }
@@ -525,6 +717,9 @@ impl Matchers {
             let labels: Vec<&str> = kinds.iter().map(|kind| kind.as_str()).collect();
             parts.push(format!("kind: {}", labels.join(", ")));
         }
+        if let Some(contains) = &self.name_contains {
+            parts.push(format!("name contains `{}`", contains.as_str()));
+        }
         if let Some(regex) = &self.name_regex {
             parts.push(format!("name matches /{}/", regex.as_str()));
         }
@@ -548,7 +743,8 @@ fn parse_size(spec: &SizeSpec) -> Result<u64, String> {
     }
 }
 
-fn parse_size_text(text: &str) -> Result<u64, String> {
+/// Parses a human-readable size such as `"500 KB"` or `"2 GB"` into bytes.
+pub fn parse_size_text(text: &str) -> Result<u64, String> {
     const EXPECTED: &str =
         "expected a non-negative number with an optional unit (B, KB, MB, GB, TB)";
     let trimmed = text.trim();
@@ -584,7 +780,8 @@ fn parse_size_text(text: &str) -> Result<u64, String> {
     Ok(bytes.round() as u64)
 }
 
-fn format_size(bytes: u64) -> String {
+/// Formats bytes using the same units accepted by [`parse_size_text`].
+pub fn format_size(bytes: u64) -> String {
     const UNITS: [(&str, u64); 4] = [
         ("TB", 1 << 40),
         ("GB", 1 << 30),
@@ -1122,38 +1319,221 @@ destination = "{{home}}/Filed"
         assert!(error.contains("not allowed in filename"), "{error}");
     }
 
+    fn rule(id: i64, name: &str, enabled: bool, destination: &str, matchers: RuleMatchers) -> Rule {
+        Rule {
+            id,
+            name: name.to_owned(),
+            enabled,
+            destination: destination.to_owned(),
+            filename: None,
+            matchers,
+        }
+    }
+
     #[test]
-    fn starter_rules_parse_and_validate() {
-        let rules = RuleSet::parse(STARTER_RULES_TOML).unwrap();
-        assert_eq!(rules.len(), 4);
-        rules.validate_paths(&std::env::temp_dir()).unwrap();
-
-        let summaries = rules.summaries();
-        let names: Vec<&str> = summaries.iter().map(|rule| rule.name.as_str()).collect();
-        assert_eq!(names, ["Invoices", "Screenshots", "Installers", "Archives"]);
-
+    fn from_rules_preserves_stored_order_and_skips_disabled() {
+        let rules = vec![
+            rule(
+                1,
+                "First",
+                true,
+                "/tmp/first",
+                RuleMatchers {
+                    ext: vec!["pdf".to_owned()],
+                    ..RuleMatchers::default()
+                },
+            ),
+            rule(
+                2,
+                "Paused",
+                false,
+                "relative-is-ignored",
+                RuleMatchers {
+                    ext: vec!["pdf".to_owned()],
+                    ..RuleMatchers::default()
+                },
+            ),
+            rule(
+                3,
+                "Second",
+                true,
+                "/tmp/second",
+                RuleMatchers {
+                    ext: vec!["pdf".to_owned()],
+                    ..RuleMatchers::default()
+                },
+            ),
+        ];
+        let set = RuleSet::from_rules(&rules).unwrap();
+        assert_eq!(set.len(), 2);
         let ctx = context(Path::new("/home/me"));
-        let matched = rules
-            .evaluate(
-                &input(
-                    "Screenshot 2026-12-21 at 10.00.png",
-                    "png",
-                    FileKind::Image,
-                    2048,
-                ),
-                &ctx,
-            )
+        let matched = set
+            .evaluate(&input("report.pdf", "pdf", FileKind::Document, 10), &ctx)
             .unwrap();
-        assert_eq!(matched.rule_name, "Screenshots");
-        assert_eq!(matched.destination, "/home/me/Pictures/Screenshots");
+        assert_eq!(matched.rule_name, "First");
+        assert_eq!(matched.destination, "/tmp/first");
 
-        let invoice = rules
-            .evaluate(
-                &input("ACME Receipt.pdf", "pdf", FileKind::Document, 2048),
-                &ctx,
-            )
+        let mut reordered = rules;
+        reordered.swap(0, 2);
+        let set = RuleSet::from_rules(&reordered).unwrap();
+        let matched = set
+            .evaluate(&input("report.pdf", "pdf", FileKind::Document, 10), &ctx)
             .unwrap();
-        assert_eq!(invoice.rule_name, "Invoices");
-        assert_eq!(invoice.destination, "/home/me/Documents/Finance/2026");
+        assert_eq!(matched.rule_name, "Second");
+    }
+
+    #[test]
+    fn name_contains_is_literal_and_case_insensitive() {
+        let rule = rule(
+            1,
+            "Contains",
+            true,
+            "/tmp/contains",
+            RuleMatchers {
+                name_contains: Some("v1.2".to_owned()),
+                ..RuleMatchers::default()
+            },
+        );
+        let set = RuleSet::from_rules(&[rule]).unwrap();
+        let ctx = context(Path::new("/home/me"));
+        assert!(
+            set.evaluate(
+                &input("Report V1.2 final.pdf", "pdf", FileKind::Document, 10),
+                &ctx
+            )
+            .is_some()
+        );
+        assert!(
+            set.evaluate(
+                &input("Report V1x2 final.pdf", "pdf", FileKind::Document, 10),
+                &ctx
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn normalize_and_validate_rule_drafts() {
+        let home = std::env::temp_dir();
+        let draft = RuleDraft {
+            name: "  Notes  ".to_owned(),
+            enabled: false,
+            destination: "{{home}}/Notes".to_owned(),
+            filename: Some("  ".to_owned()),
+            matchers: RuleMatchers {
+                ext: vec![" .TXT ".to_owned(), "txt".to_owned()],
+                name_contains: Some("  invoice  ".to_owned()),
+                ..RuleMatchers::default()
+            },
+        };
+        let normalized = validate_rule_draft(draft, &home).unwrap();
+        assert_eq!(normalized.name, "Notes");
+        assert!(!normalized.enabled);
+        assert_eq!(normalized.filename, None);
+        assert_eq!(normalized.matchers.ext, ["txt"]);
+        assert_eq!(
+            normalized.matchers.name_contains.as_deref(),
+            Some("invoice")
+        );
+
+        let valid = || RuleDraft {
+            name: "Rule".to_owned(),
+            enabled: true,
+            destination: "/tmp/out".to_owned(),
+            filename: None,
+            matchers: RuleMatchers {
+                ext: vec!["txt".to_owned()],
+                ..RuleMatchers::default()
+            },
+        };
+        let mut empty_name = valid();
+        empty_name.name = "  ".to_owned();
+        assert!(
+            normalize_rule_draft(empty_name)
+                .unwrap_err()
+                .to_string()
+                .contains("name cannot be empty")
+        );
+
+        let mut empty_match = valid();
+        empty_match.matchers.ext.clear();
+        assert!(
+            normalize_rule_draft(empty_match)
+                .unwrap_err()
+                .to_string()
+                .contains("match must set at least one")
+        );
+
+        let mut bad_regex = valid();
+        bad_regex.matchers.name_regex = Some("(".to_owned());
+        assert!(
+            normalize_rule_draft(bad_regex)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid name_regex")
+        );
+
+        let mut bad_range = valid();
+        bad_range.matchers.size_min = Some(100);
+        bad_range.matchers.size_max = Some(10);
+        assert!(
+            normalize_rule_draft(bad_range)
+                .unwrap_err()
+                .to_string()
+                .contains("size_min cannot be greater than size_max")
+        );
+
+        let mut relative = valid();
+        relative.destination = "relative/folder".to_owned();
+        assert!(
+            normalize_rule_draft(relative)
+                .unwrap_err()
+                .to_string()
+                .contains("destination must be an absolute path")
+        );
+    }
+
+    #[test]
+    fn import_rules_toml_orders_by_priority_and_preserves_templates() {
+        let source = r#"
+[[rules]]
+name = "Low"
+priority = 10
+match = { ext = ["txt"] }
+destination = "{{home}}/Low"
+
+[[rules]]
+name = "High"
+priority = 50
+match = { ext = ["pdf"], size_min = "10 KB" }
+destination = "{{home}}/High/{{year}}"
+filename = "{{stem}}-{{rule}}.{{ext}}"
+
+[[rules]]
+name = "Tie"
+priority = 50
+match = { kind = ["image"] }
+destination = "/tmp/Tie"
+"#;
+        let drafts = import_rules_toml(source).unwrap();
+        let names: Vec<&str> = drafts.iter().map(|draft| draft.name.as_str()).collect();
+        assert_eq!(names, ["High", "Tie", "Low"]);
+        assert!(drafts.iter().all(|draft| draft.enabled));
+        assert_eq!(drafts[0].destination, "{{home}}/High/{{year}}");
+        assert_eq!(
+            drafts[0].filename.as_deref(),
+            Some("{{stem}}-{{rule}}.{{ext}}")
+        );
+        assert_eq!(drafts[0].matchers.ext, ["pdf"]);
+        assert_eq!(drafts[0].matchers.size_min, Some(10 * 1024));
+        assert_eq!(drafts[1].matchers.kind, [FileKind::Image]);
+
+        let duplicate = "[[rules]]\nname = \"Same\"\nmatch = { ext = [\"pdf\"] }\ndestination = \"/tmp/x\"\n[[rules]]\nname = \"same\"\nmatch = { ext = [\"txt\"] }\ndestination = \"/tmp/y\"\n";
+        let error = import_rules_toml(duplicate).unwrap_err().to_string();
+        assert!(error.contains("duplicate rule name"), "{error}");
+
+        let invalid = "[[rules]]\nname = \"Broken\"\nmatch = { name_regex = \"(\" }\ndestination = \"/tmp/x\"\n";
+        let error = import_rules_toml(invalid).unwrap_err().to_string();
+        assert!(error.contains("invalid name_regex"), "{error}");
     }
 }

@@ -8,6 +8,7 @@ mod filed;
 mod files;
 mod folders;
 mod operations;
+mod rules;
 
 pub use filed::{FiledFileRow, NewFiledFile};
 pub use files::{
@@ -98,6 +99,26 @@ const MIGRATIONS: &[&str] = &[
     ) STRICT;
 
     CREATE INDEX filed_files_size_idx ON filed_files(size_bytes);",
+    // 5 — Rules move from rules.toml into the app database (schema v5).
+    "CREATE TABLE rules (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        position      INTEGER NOT NULL,
+        name          TEXT NOT NULL COLLATE NOCASE UNIQUE,
+        enabled       INTEGER NOT NULL DEFAULT 1,
+        ext           TEXT NOT NULL DEFAULT '[]',
+        kind          TEXT NOT NULL DEFAULT '[]',
+        name_contains TEXT,
+        name_regex    TEXT,
+        name_glob     TEXT,
+        size_min      INTEGER,
+        size_max      INTEGER,
+        destination   TEXT NOT NULL,
+        filename      TEXT,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+    ) STRICT;
+
+    CREATE INDEX rules_position_idx ON rules(position, id);",
 ];
 
 /// Schema version this build expects, equal to the number of migrations.
@@ -119,6 +140,8 @@ pub enum StoreError {
     SchemaTooNew { found: u32, supported: u32 },
     #[error("`{path}` is already watched")]
     AlreadyWatched { path: String },
+    #[error("a rule named `{name}` already exists")]
+    RuleNameTaken { name: String },
 }
 
 /// A handle to the state database. Kept on the engine thread; `rusqlite::Connection` is
@@ -181,6 +204,25 @@ impl Store {
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
+
+    /// Reads a value from the `meta` key/value table.
+    pub fn meta_value(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT value FROM meta WHERE key = ?1")?;
+        let mut rows = stmt.query_map(rusqlite::params![key], |row| row.get(0))?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// Writes a value to the `meta` key/value table.
+    pub fn set_meta_value(&mut self, key: &str, value: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![key, value],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -230,6 +272,7 @@ mod tests {
             "suggestions",
             "operations",
             "filed_files",
+            "rules",
         ] {
             let count: i64 = store
                 .connection()

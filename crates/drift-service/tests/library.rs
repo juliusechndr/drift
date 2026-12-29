@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use drift_core::{DuplicateLocation, DuplicateView, FileKind, InboxItem};
+use drift_core::{DuplicateLocation, DuplicateView, FileKind, InboxItem, RuleDraft, RuleMatchers};
 use drift_service::{Change, Library, ServiceConfig, ServiceError};
 use drift_store::{FileMetadata, NewFile, OPERATION_DONE, OPERATION_KIND_MOVE, Store};
 use serde_json::json;
@@ -61,9 +61,13 @@ impl Fixture {
         self.watch.join(name)
     }
 
-    /// Writes `rules.toml`; the engine's file watcher picks it up.
+    /// Writes the legacy `rules.toml` file read once during startup migration.
     fn write_rules(&self, source: &str) {
         fs::write(&self.rules, source).unwrap();
+    }
+
+    fn legacy_rules(&self) -> &Path {
+        &self.rules
     }
 
     fn spawn(&self, paused: bool) -> Library {
@@ -92,12 +96,18 @@ fn toml_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// A minimal one-rule file matching `ext` under the given rule name and destination.
-fn single_rule_toml(name: &str, priority: i32, ext: &str, destination: &Path) -> String {
-    format!(
-        "[[rules]]\nname = \"{name}\"\npriority = {priority}\nmatch = {{ ext = [\"{ext}\"] }}\ndestination = \"{}\"\n",
-        toml_path(destination)
-    )
+/// A draft rule matching a single extension to an absolute destination path.
+fn ext_rule_draft(name: &str, ext: &str, destination: &Path) -> RuleDraft {
+    RuleDraft {
+        name: name.to_owned(),
+        enabled: true,
+        destination: toml_path(destination),
+        filename: None,
+        matchers: RuleMatchers {
+            ext: vec![ext.to_owned()],
+            ..RuleMatchers::default()
+        },
+    }
 }
 
 fn inbox_names(library: &Library) -> Vec<String> {
@@ -397,26 +407,23 @@ fn rules_drive_suggestions_and_approval_moves_with_undo() {
     let dest_root = fixture.root().join("Filed");
     let invoices_dir = dest_root.join("Invoices");
     let fallback_dir = dest_root.join("Other");
-    fixture.write_rules(&format!(
-        r#"
-[[rules]]
-name = "Invoices"
-priority = 100
-match = {{ ext = ["pdf"], name_regex = "(?i)invoice|receipt" }}
-destination = "{invoices}"
-filename = "{{{{stem}}}} - {{{{rule}}}}.{{{{ext}}}}"
-
-[[rules]]
-name = "Fallback PDF"
-priority = 10
-match = {{ ext = ["pdf"] }}
-destination = "{fallback}"
-"#,
-        invoices = toml_path(&invoices_dir),
-        fallback = toml_path(&fallback_dir),
-    ));
-
     let library = fixture.spawn(false);
+    library
+        .create_rule(RuleDraft {
+            name: "Invoices".to_owned(),
+            enabled: true,
+            destination: toml_path(&invoices_dir),
+            filename: Some("{{stem}} - {{rule}}.{{ext}}".to_owned()),
+            matchers: RuleMatchers {
+                ext: vec!["pdf".to_owned()],
+                name_regex: Some("(?i)invoice|receipt".to_owned()),
+                ..RuleMatchers::default()
+            },
+        })
+        .unwrap();
+    library
+        .create_rule(ext_rule_draft("Fallback PDF", "pdf", &fallback_dir))
+        .unwrap();
     library.add_folder(&fixture.watch).unwrap();
 
     // No rule matches text files: the item stays in the inbox with no suggestion.
@@ -437,7 +444,7 @@ destination = "{fallback}"
             .any(|item| item.name == "notes.txt")
     );
 
-    // A receipt PDF gets the highest-priority rule's suggestion, including its filename template.
+    // A receipt PDF gets the first rule's suggestion, including its filename template.
     fs::write(
         fixture.watch_path("ACME Receipt 2026.pdf"),
         b"receipt bytes",
@@ -449,7 +456,7 @@ destination = "{fallback}"
         .clone()
         .expect("invoice rule should match");
     assert_eq!(suggestion.rule_name, "Invoices");
-    assert_eq!(suggestion.priority, 100);
+    assert_eq!(suggestion.priority, 2);
     assert_eq!(PathBuf::from(&suggestion.destination_dir), invoices_dir);
     assert_eq!(
         suggestion.suggested_name,
@@ -509,7 +516,7 @@ destination = "{fallback}"
         .clone()
         .expect("fallback rule should match");
     assert_eq!(other_suggestion.rule_name, "Fallback PDF");
-    assert_eq!(other_suggestion.priority, 10);
+    assert_eq!(other_suggestion.priority, 1);
     assert_eq!(
         PathBuf::from(&other_suggestion.destination_dir),
         fallback_dir
@@ -555,112 +562,280 @@ destination = "{fallback}"
 }
 
 #[test]
-fn rules_hot_reload_to_new_rule_keeps_last_good_on_error_and_recovers() {
+fn rule_crud_updates_pending_suggestions_immediately() {
     let fixture = Fixture::new();
     let dest_a = fixture.root().join("A");
     let dest_b = fixture.root().join("B");
     let dest_c = fixture.root().join("C");
-    fixture.write_rules(&single_rule_toml("Alpha", 10, "txt", &dest_a));
-
     let library = fixture.spawn(false);
     library.add_folder(&fixture.watch).unwrap();
     fs::write(fixture.watch_path("sample.txt"), b"hello").unwrap();
     let item = wait_for_file(&library, "sample.txt");
+    assert!(item.suggestion.is_none());
+
+    // Creating a rule appended at the bottom immediately updates the pending suggestion.
+    let alpha = library
+        .create_rule(ext_rule_draft("Alpha", "txt", &dest_a))
+        .unwrap();
+    let suggestion = wait_for_file(&library, "sample.txt")
+        .suggestion
+        .expect("Alpha should suggest");
+    assert_eq!(suggestion.rule_name, "Alpha");
+    assert_eq!(PathBuf::from(suggestion.destination_dir), dest_a);
+
+    // A second rule is appended below Alpha, so Alpha still wins.
+    let beta = library
+        .create_rule(ext_rule_draft("Beta", "txt", &dest_b))
+        .unwrap();
+    let state = library.rules().unwrap();
     assert_eq!(
-        item.suggestion.as_ref().map(|s| s.rule_name.as_str()),
+        state
+            .rules
+            .iter()
+            .map(|rule| rule.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Alpha", "Beta"]
+    );
+    assert_eq!(
+        suggestion_rule(&library, "sample.txt").as_deref(),
         Some("Alpha")
     );
-    let state = library.rules().unwrap();
-    assert_eq!(state.rules.len(), 1);
-    assert_eq!(state.rules[0].name, "Alpha");
-    assert_eq!(state.rules[0].description, "extension: txt");
-    assert!(state.error.is_none());
-    assert!(state.path.ends_with("rules.toml"));
 
-    // Valid edit: picked up without calling reload, and the pending suggestion updates.
-    fixture.write_rules(&single_rule_toml("Beta", 20, "txt", &dest_b));
-    wait_until("Beta to load via hot reload", || {
-        let state = library.rules().unwrap();
-        (state.error.is_none()
-            && state.rules.first().map(|rule| rule.name.as_str()) == Some("Beta"))
-        .then_some(())
-    });
-    wait_until("sample.txt suggestion to become Beta", || {
-        suggestion_rule(&library, "sample.txt")
-            .filter(|name| name == "Beta")
-            .map(|_| ())
-    });
+    // Disabling the first rule lets the next matching rule take over without a reload.
+    library.set_rule_enabled(alpha.id, false).unwrap();
     assert_eq!(
-        PathBuf::from(
-            library.inbox().unwrap()[0]
-                .suggestion
-                .as_ref()
-                .unwrap()
-                .destination_dir
-                .clone()
-        ),
-        dest_b
-    );
-
-    // Broken edit: error shown, previous rules stay active, item still suggests Beta.
-    fixture.write_rules(
-        "[[rules]]\nname = \"Broken\"\nmatch = { name_regex = \"(\" }\ndestination = \"/tmp/x\"\n",
-    );
-    wait_until("rules error to appear", || {
-        library
-            .rules()
-            .unwrap()
-            .error
-            .filter(|err| err.contains("invalid name_regex"))
-            .map(|_| ())
-    });
-    let state = library.rules().unwrap();
-    assert_eq!(state.rules.len(), 1);
-    assert_eq!(state.rules[0].name, "Beta");
-    let item = wait_for_file(&library, "sample.txt");
-    assert_eq!(
-        item.suggestion.as_ref().map(|s| s.rule_name.as_str()),
+        suggestion_rule(&library, "sample.txt").as_deref(),
         Some("Beta")
     );
-    assert_eq!(
-        PathBuf::from(item.suggestion.unwrap().destination_dir),
-        dest_b
-    );
+    let beta_suggestion = wait_for_file(&library, "sample.txt").suggestion.unwrap();
+    assert_eq!(PathBuf::from(beta_suggestion.destination_dir), dest_b);
 
-    // Manual reload reports the same error and still keeps Beta.
-    library.reload_rules().unwrap();
+    // Re-enabling and then moving Beta up changes the winner.
+    library.set_rule_enabled(alpha.id, true).unwrap();
+    assert_eq!(
+        suggestion_rule(&library, "sample.txt").as_deref(),
+        Some("Alpha")
+    );
+    library.move_rule(beta.id, -1).unwrap();
     let state = library.rules().unwrap();
-    assert!(state.error.is_some());
-    assert_eq!(state.rules[0].name, "Beta");
-
-    // Fixing the file clears the error and updates the suggestion.
-    fixture.write_rules(&single_rule_toml("Gamma", 30, "txt", &dest_c));
-    wait_until("Gamma to load", || {
-        let state = library.rules().unwrap();
-        (state.error.is_none()
-            && state.rules.first().map(|rule| rule.name.as_str()) == Some("Gamma"))
-        .then_some(())
-    });
-    wait_until("sample.txt suggestion to become Gamma", || {
-        suggestion_rule(&library, "sample.txt")
-            .filter(|name| name == "Gamma")
-            .map(|_| ())
-    });
     assert_eq!(
-        PathBuf::from(
-            library.inbox().unwrap()[0]
-                .suggestion
-                .as_ref()
-                .unwrap()
-                .destination_dir
-                .clone()
-        ),
-        dest_c
+        state
+            .rules
+            .iter()
+            .map(|rule| rule.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Beta", "Alpha"]
     );
+    assert_eq!(
+        suggestion_rule(&library, "sample.txt").as_deref(),
+        Some("Beta")
+    );
+
+    // Updating Alpha changes its destination; disabling Beta makes Alpha win again.
+    library
+        .update_rule(alpha.id, ext_rule_draft("Alpha", "txt", &dest_c))
+        .unwrap();
+    library.set_rule_enabled(beta.id, false).unwrap();
+    let alpha_suggestion = wait_for_file(&library, "sample.txt").suggestion.unwrap();
+    assert_eq!(alpha_suggestion.rule_name, "Alpha");
+    assert_eq!(PathBuf::from(alpha_suggestion.destination_dir), dest_c);
+
+    // Deleting rules removes the suggestion immediately.
+    library.delete_rule(alpha.id).unwrap();
+    assert!(wait_for_file(&library, "sample.txt").suggestion.is_none());
+    library.delete_rule(beta.id).unwrap();
+    assert!(library.rules().unwrap().rules.is_empty());
+    assert!(matches!(
+        library.delete_rule(alpha.id),
+        Err(ServiceError::RuleNotFound { .. })
+    ));
 }
 
 #[test]
-fn broken_rules_at_startup_leave_no_rules_active_and_report_the_error() {
+fn rule_validation_auto_names_and_store_errors_are_plain() {
+    let fixture = Fixture::new();
+    let dest = fixture.root().join("Documents").join("Notes");
+    let library = fixture.spawn(false);
+    let state = library.rules().unwrap();
+    assert!(state.rules.is_empty());
+    assert!(state.error.is_none());
+
+    // Blank name is generated from the destination folder; duplicate names are rejected
+    // case-insensitively.
+    let mut draft = ext_rule_draft("", "txt", &dest);
+    let first = library.create_rule(draft.clone()).unwrap();
+    assert_eq!(first.name, "Notes");
+    let mut duplicate = draft.clone();
+    duplicate.name = "notes".to_owned();
+    match library.create_rule(duplicate).unwrap_err() {
+        ServiceError::InvalidRule(message) => {
+            assert!(
+                message.to_lowercase().contains("already exists"),
+                "{message}"
+            )
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+
+    // Invalid regex, extension, size range and empty matcher set are rejected.
+    draft.name = "Broken regex".to_owned();
+    draft.matchers.name_regex = Some("(".to_owned());
+    assert!(matches!(
+        library.create_rule(draft.clone()),
+        Err(ServiceError::InvalidRule(_))
+    ));
+    draft.matchers.name_regex = None;
+    draft.matchers.ext = vec!["bad.ext".to_owned()];
+    assert!(matches!(
+        library.create_rule(draft.clone()),
+        Err(ServiceError::InvalidRule(_))
+    ));
+    draft.matchers.ext = vec!["txt".to_owned()];
+    draft.matchers.size_min = Some(100);
+    draft.matchers.size_max = Some(10);
+    assert!(matches!(
+        library.create_rule(draft.clone()),
+        Err(ServiceError::InvalidRule(_))
+    ));
+    draft.matchers.size_min = None;
+    draft.matchers.size_max = None;
+    draft.matchers.ext.clear();
+    draft.name = "Empty".to_owned();
+    assert!(matches!(
+        library.create_rule(draft.clone()),
+        Err(ServiceError::InvalidRule(_))
+    ));
+
+    // Missing ids report RuleNotFound; name_contains matches case-insensitively.
+    assert!(matches!(
+        library.update_rule(999_999, ext_rule_draft("Missing", "txt", &dest)),
+        Err(ServiceError::RuleNotFound { .. })
+    ));
+    assert!(matches!(
+        library.delete_rule(999_999),
+        Err(ServiceError::RuleNotFound { .. })
+    ));
+    assert!(matches!(
+        library.move_rule(999_999, -1),
+        Err(ServiceError::RuleNotFound { .. })
+    ));
+    assert!(matches!(
+        library.set_rule_enabled(999_999, false),
+        Err(ServiceError::RuleNotFound { .. })
+    ));
+    let contains = library
+        .create_rule(RuleDraft {
+            name: "Receipts".to_owned(),
+            enabled: true,
+            destination: toml_path(&dest),
+            filename: None,
+            matchers: RuleMatchers {
+                name_contains: Some("receipt".to_owned()),
+                ..RuleMatchers::default()
+            },
+        })
+        .unwrap();
+    assert_eq!(contains.matchers.name_contains.as_deref(), Some("receipt"));
+
+    // name_contains matches a pending filename case-insensitively.
+    library.add_folder(&fixture.watch).unwrap();
+    fs::write(fixture.watch_path("ACME Receipt.PDF"), b"receipt").unwrap();
+    let item = wait_for_file(&library, "ACME Receipt.PDF");
+    let suggestion = item.suggestion.expect("name_contains rule should match");
+    assert_eq!(suggestion.rule_name, "Receipts");
+    assert_eq!(PathBuf::from(suggestion.destination_dir), dest);
+}
+
+#[test]
+fn legacy_rules_import_priority_order_templates_and_import_once() {
+    let fixture = Fixture::new();
+    let dest_a = fixture.root().join("A");
+    let dest_b = fixture.root().join("B");
+    let dest_c = fixture.root().join("C");
+    let legacy = format!(
+        r#"
+[[rules]]
+name = "Low"
+priority = 10
+match = {{ ext = ["txt"] }}
+destination = "{a}"
+
+[[rules]]
+name = "High"
+priority = 50
+match = {{ ext = ["txt"], name_regex = "(?i)note" }}
+destination = "{b}"
+filename = "{{{{stem}}}} - imported.{{{{ext}}}}"
+
+[[rules]]
+name = "Medium Tie"
+priority = 50
+match = {{ kind = ["image"] }}
+destination = "{c}/{{{{year}}}}"
+"#,
+        a = toml_path(&dest_a),
+        b = toml_path(&dest_b),
+        c = toml_path(&dest_c),
+    );
+    fixture.write_rules(&legacy);
+
+    let library = fixture.spawn(false);
+    let state = library.rules().unwrap();
+    assert!(state.error.is_none(), "unexpected import error: {state:?}");
+    assert_eq!(
+        state
+            .rules
+            .iter()
+            .map(|rule| rule.name.as_str())
+            .collect::<Vec<_>>(),
+        ["High", "Medium Tie", "Low"],
+        "priority descending with declaration order for ties"
+    );
+    assert_eq!(
+        state.rules[0].filename.as_deref(),
+        Some("{{stem}} - imported.{{ext}}")
+    );
+    assert_eq!(
+        state.rules[1].destination,
+        format!("{}/{{{{year}}}}", toml_path(&dest_c))
+    );
+    assert_eq!(
+        state.rules[0].matchers.name_regex.as_deref(),
+        Some("(?i)note")
+    );
+    assert_eq!(fs::read_to_string(fixture.legacy_rules()).unwrap(), legacy);
+    assert_eq!(
+        Store::open(&fixture.db)
+            .unwrap()
+            .meta_value("legacy_rules_imported")
+            .unwrap()
+            .as_deref(),
+        Some("1")
+    );
+
+    // Highest-priority imported rule wins for a matching pending file.
+    library.add_folder(&fixture.watch).unwrap();
+    fs::write(fixture.watch_path("note.txt"), b"hello").unwrap();
+    let item = wait_for_file(&library, "note.txt");
+    let suggestion = item.suggestion.expect("imported rule should match");
+    assert_eq!(suggestion.rule_name, "High");
+    assert_eq!(suggestion.suggested_name, "note - imported.txt");
+    assert_eq!(PathBuf::from(suggestion.destination_dir), dest_b);
+
+    // Import happens only once: deleting rules and restarting must not re-import the file.
+    for rule in library.rules().unwrap().rules {
+        library.delete_rule(rule.id).unwrap();
+    }
+    drop(library);
+    let library = fixture.spawn(false);
+    let state = library.rules().unwrap();
+    assert!(state.rules.is_empty());
+    assert!(state.error.is_none());
+    assert_eq!(fs::read_to_string(fixture.legacy_rules()).unwrap(), legacy);
+}
+
+#[test]
+fn broken_legacy_import_warns_without_blocking_new_rules() {
     let fixture = Fixture::new();
     fixture.write_rules(
         "[[rules]]\nname = \"Broken\"\nmatch = { ext = [] }\ndestination = \"/tmp/x\"\n",
@@ -675,24 +850,43 @@ fn broken_rules_at_startup_leave_no_rules_active_and_report_the_error() {
             .is_some_and(|err| err.contains("ext must list at least one extension")),
         "unexpected rules state: {state:?}"
     );
+    // Migration still marked as handled so the broken file is not retried forever.
+    assert_eq!(
+        Store::open(&fixture.db)
+            .unwrap()
+            .meta_value("legacy_rules_imported")
+            .unwrap()
+            .as_deref(),
+        Some("1")
+    );
 
-    library.add_folder(&fixture.watch).unwrap();
-    fs::write(fixture.watch_path("sample.txt"), b"hello").unwrap();
-    let item = wait_for_file(&library, "sample.txt");
-    assert!(item.suggestion.is_none());
-    assert!(matches!(
-        library.approve_file(item.id),
-        Err(ServiceError::NoMatchingRule { .. })
-    ));
-    assert!(fixture.watch_path("sample.txt").exists());
+    // The app remains usable: a new DB rule can be created and clears the warning.
+    let dest = fixture.root().join("Notes");
+    let rule = library
+        .create_rule(ext_rule_draft("Notes", "txt", &dest))
+        .unwrap();
+    assert_eq!(rule.name, "Notes");
+    let state = library.rules().unwrap();
+    assert!(state.error.is_none());
+    assert_eq!(state.rules.len(), 1);
+}
 
-    // Removing the broken file is a valid "no rules" state and clears the error.
-    fs::remove_file(&fixture.rules).unwrap();
-    wait_until("error to clear after removing rules.toml", || {
-        let state = library.rules().unwrap();
-        (state.error.is_none() && state.rules.is_empty()).then_some(())
-    });
-    assert_eq!(suggestion_rule(&library, "sample.txt"), None);
+#[test]
+fn fresh_profile_starts_with_no_rules_and_no_legacy_file() {
+    let fixture = Fixture::new();
+    let library = fixture.spawn(false);
+    let state = library.rules().unwrap();
+    assert!(state.rules.is_empty());
+    assert!(state.error.is_none());
+    assert!(!fixture.legacy_rules().exists());
+    assert_eq!(
+        Store::open(&fixture.db)
+            .unwrap()
+            .meta_value("legacy_rules_imported")
+            .unwrap()
+            .as_deref(),
+        Some("1")
+    );
 }
 
 #[test]
@@ -1000,7 +1194,7 @@ fn manual_filing_and_always_do_this_learn_a_winning_rule() {
         entry.destination_display
     );
 
-    // "Always do this": append a rule matching .txt files to the chosen folder.
+    // "Always do this": add a rule matching .txt files to the chosen folder at the top.
     let rule_name = library
         .learn_rule_from_operation(filed.operation_id)
         .unwrap();
@@ -1009,7 +1203,8 @@ fn manual_filing_and_always_do_this_learn_a_winning_rule() {
     assert!(state.error.is_none());
     assert_eq!(state.rules.len(), 1);
     assert_eq!(state.rules[0].name, "TXT files");
-    assert_eq!(state.rules[0].description, "extension: txt");
+    assert_eq!(state.rules[0].matchers.ext, ["txt"]);
+    assert!(state.rules[0].matchers.kind.is_empty());
     let home = drift_platform::home_dir().unwrap();
     let expected_template = match dest_dir.strip_prefix(&home) {
         Ok(rest) if rest.as_os_str().is_empty() => "{{home}}".to_owned(),
@@ -1017,12 +1212,7 @@ fn manual_filing_and_always_do_this_learn_a_winning_rule() {
         Err(_) => toml_path(&dest_dir),
     };
     assert_eq!(state.rules[0].destination, expected_template);
-    assert!(
-        fs::read_to_string(&fixture.rules)
-            .unwrap()
-            .contains("[[rules]]")
-    );
-    assert_eq!(state.rules[0].priority, 10);
+    assert!(!fixture.legacy_rules().exists());
 
     // The learned rule suggests the folder for the next .txt file and approve uses it.
     fs::write(fixture.watch_path("second.txt"), b"second note").unwrap();
@@ -1067,7 +1257,7 @@ fn manual_filing_and_always_do_this_learn_a_winning_rule() {
     assert_eq!(library.history().unwrap()[1].status, "undone");
     assert_eq!(library.rules().unwrap().rules.len(), 1);
 
-    // A second learned rule for the same extension is numbered and wins by priority.
+    // A second learned rule for the same extension is numbered and inserted at the top.
     fs::write(fixture.watch_path("third.txt"), b"third").unwrap();
     let third = wait_for_file(&library, "third.txt");
     let dest2 = fixture.root().join("Notes2");
@@ -1080,8 +1270,15 @@ fn manual_filing_and_always_do_this_learn_a_winning_rule() {
     let rules = library.rules().unwrap().rules;
     assert_eq!(rules.len(), 2);
     assert_eq!(rules[0].name, "TXT files 2");
-    assert_eq!(rules[0].priority, 20);
-    assert_eq!(rules[1].priority, 10);
+    assert_eq!(rules[0].matchers.ext, ["txt"]);
+    assert_eq!(rules[1].name, "TXT files");
+
+    // The newest learned rule is first in evaluation order and wins for new files.
+    fs::write(fixture.watch_path("fourth.txt"), b"fourth").unwrap();
+    let fourth = wait_for_file(&library, "fourth.txt");
+    let suggestion = fourth.suggestion.expect("learned rule should match");
+    assert_eq!(suggestion.rule_name, "TXT files 2");
+    assert_eq!(PathBuf::from(suggestion.destination_dir), dest2);
 }
 
 #[test]

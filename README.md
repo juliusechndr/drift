@@ -6,13 +6,13 @@
 
 ## Why Drift?
 
-- **Private and local-first.** No account, cloud service, or telemetry — your files, suggestions, and rules stay on your machine.
-- **Rules you can read and edit.** Suggestions come from a plain `rules.toml`: match by extension, file kind, filename pattern, or size, and route files with `{{home}}`/`{{year}}` destination templates.
+- **Private and local-first.** No account, cloud service, or telemetry - your files, suggestions, and rules stay on your machine.
+- **Rules you can edit in the app.** Build rules visually: match by file type, extension, part of the name, size, or a filename pattern, and send matches to a folder (with an optional year subfolder). Advanced options include regex, glob, renaming, and `{{home}}`/`{{year}}` destination templates.
 - **Suggest, then approve.** New files wait in an Inbox until you press `Enter`, choose a folder, or ignore them. Manual choices can be remembered with one click as a rule.
 - **Safe by design.** Every move and trash is journaled and undoable (including across restarts), name collisions become numbered copies instead of overwriting, and byte-identical duplicates are flagged with BLAKE3.
 - **Native and fast.** Built in Rust with egui for Windows, macOS, and Linux (X11 and Wayland), with no Electron, WebView2, or browser runtime.
 
-Looking for a Hazel alternative on Windows or Linux — or a simpler, open-source, plain-text-rules file organizer on macOS? Drift is built for that: rule-based file automation with a keyboard-driven inbox and undo.
+Looking for a Hazel alternative on Windows or Linux — or a simpler, open-source, rule-based file organizer on macOS? Drift is built for that: rule-based file automation with a keyboard-driven inbox and undo.
 
 > **Status: M4 complete — platform hardening.** Rules suggest destinations; press `Enter` to file, `e` to choose any folder and optionally **Always** to learn a rule, `Delete` to move a file to the Trash, and `Ctrl+Z` or the **History** tab to undo. Byte-identical files are flagged automatically. Windows, macOS, and Linux installers are configured and built by CI (see [Install](#install)). For architecture, packaging internals, and release steps, see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
@@ -125,13 +125,13 @@ When another tracked file (an existing file or pending arrival in a watched fold
 
 Hover the label for the matching file's full path. Duplicate labels are informational: you can still file, ignore, or trash the file. Hashing only happens for same-size candidates, is cached, and zero-byte files are skipped.
 
-### Filing manually and “Always”
+### Filing manually and "Always"
 
 Press `e` (or choose **Choose**) to open the native folder picker, choose a destination, and Drift moves the file there keeping its name (adding ` (1)` before the extension if something with that name already exists). The success notice shows where it went and offers an **Always** button.
 
-Clicking **Always** adds a rule to `rules.toml` that sends files with that extension (or kind, for files without an extension) to the chosen folder. For example, filing `notes.txt` into `~/Notes` creates a rule named `TXT files` with destination `{{home}}/Notes` and a priority 10 above every existing rule, so it wins. Similar rules for the same extension are numbered (`TXT files 2`). The new rule is validated, written, and active immediately; it appears in **Rules** and can be edited or removed in `rules.toml`.
+Clicking **Always** adds a rule at the very top of your Rules list that sends files with that extension (or kind, for files without an extension) to the chosen folder. For example, filing `notes.txt` into `~/Notes` creates a rule named `TXT files` with destination `{{home}}/Notes`; because first match wins, it takes priority over your existing rules. Similar rules for the same extension are numbered (`TXT files 2`). The new rule is active immediately and appears in **Rules**, where you can edit, pause, reorder, or delete it.
 
-Because the learned rule matches every file with that extension or kind, it may offer the destination for more files than the one you filed. Narrow or delete it in `rules.toml` if that is too broad. If `rules.toml` currently contains an error, learning a rule reports the error and leaves the file unchanged; fix the rule file first.
+Because the learned rule matches every file with that extension or kind, it may offer the destination for more files than the one you filed. Narrow, pause, or delete it in **Rules** if that is too broad.
 
 ### Trash, undo, and History
 
@@ -148,11 +148,25 @@ The **Launch at login** control starts Drift quietly in the tray when you sign i
 
 ### Rules
 
-**Rules** shows the active rules in evaluation order (highest priority first; ties go to the rule listed first) with their priority, matcher summary, destination template, and optional filename template. **Reload** re-reads the file immediately (saving in an editor already hot-reloads within about a quarter second), **Reveal** shows it in the file manager, and **Edit** opens it in your default editor. If the file has a problem, the Rules view explains the error and Drift keeps using the previous valid rules until the file is fixed. Deleting `rules.toml` leaves Drift with no rules (and a starter file is recreated on the next launch).
+**Rules** lists your rules in evaluation order: Drift checks from top to bottom and the first matching rule wins. Each card shows a plain-language summary, destination, optional rename template, an enabled switch, and **Up**, **Down**, **Edit**, and **Delete** buttons. Use the switch to pause a rule without deleting it, and move rules up or down to change priority. **Delete** asks for confirmation. **New rule** appends a rule at the bottom of the list; learned **Always** rules are inserted at the top so they win.
+
+![Drift Rules tab showing rule cards with summaries, destinations, and controls](docs/assets/screenshot-rules.png)
+
+The rule editor has:
+
+- **Name** (optional): left blank, Drift generates a unique name from the destination folder or conditions; duplicate names are rejected case-insensitively.
+- **File type**: **Any**, one or more **Kinds** (Image, Document, Archive, Installer, Audio, Video, Code, Other), or specific **Extensions** such as `pdf, docx`.
+- **Name contains**: a simple case-insensitive substring match on the file name.
+- **Save files to**: the folder picker. Folders inside your home directory are stored as `{{home}}/...`; enable **Add a year subfolder** to append `{{year}}`.
+- **Advanced options**: regex or glob name matching, minimum/maximum size, a filename rename template, and a raw destination template.
+
+The editor shows a live plain-language preview, the number of files waiting in the Inbox that currently match, and inline validation errors. Saving recompiles the rule set immediately and refreshes pending Inbox suggestions. Rules are stored in Drift's SQLite database, not in a text file; there are no Edit/Reveal/Reload file buttons.
+
+If a legacy `rules.toml` exists from an older Drift version, Drift imports it once on first launch when the rules list is empty, preserving priorities, conditions, and templates, and leaves the old file untouched. Import problems appear as a non-blocking warning in the Rules tab.
 
 ### Pause
 
-Use **Pause** or **Resume** in the window, or the tray menu's **Pause watching / Resume watching** item. While paused, Drift ignores filesystem events and drops queued checks; new files are not lost. Resuming reconciles every folder, so files that arrived during the pause appear in the inbox. The tray tooltip shows `Drift — paused` or `Drift — paused · N to review`. Rules still reload while paused.
+Use **Pause** or **Resume** in the window, or the tray menu's **Pause watching / Resume watching** item. While paused, Drift ignores filesystem events and drops queued checks; new files are not lost. Resuming reconciles every folder, so files that arrived during the pause appear in the inbox. The tray tooltip shows `Drift — paused` or `Drift — paused · N to review`. Rule edits still update suggestions while paused.
 
 ### Notifications
 
@@ -183,70 +197,46 @@ The same banner appears on Windows, macOS, or X11 when the configured hotkey cou
 
 If the tray icon is missing on GNOME, install/enable the AppIndicator extension and make sure `libayatana-appindicator3-1` is installed (the `.deb` does this for you), then log out and back in. `--toggle` also works when no tray is visible, as long as Drift is running (for example started via **Launch at login**).
 
-## rules.toml
+## Rule reference
 
-Stored next to `settings.json` in Drift's config folder (`%APPDATA%\Drift\rules.toml` on Windows, `~/Library/Application Support/Drift/rules.toml` on macOS, `~/.config/drift/rules.toml` on Linux). On first run Drift writes a commented starter with four example rules:
+Rules are managed in **Rules** and stored in `drift.db` (see [Where data lives](#where-data-lives)). The visual editor covers the common cases; the same fields are available under **Advanced options** when you need more control.
 
-```toml
-[[rules]]
-name = "Invoices"
-priority = 100
-match = { ext = ["pdf"], name_regex = "(?i)invoice|receipt" }
-destination = "{{home}}/Documents/Finance/{{year}}"
+### File matching
 
-[[rules]]
-name = "Screenshots"
-priority = 50
-match = { kind = ["image"], name_glob = "Screen*shot*" }
-# filename = "{{stem}} - {{rule}}.{{ext}}"   # optional rename
-destination = "{{home}}/Pictures/Screenshots"
-```
+All matchers on a rule must apply (AND), and a rule needs at least one matcher. Matching is case-insensitive for extensions, kinds, globs, and **Name contains**.
 
-### Fields
-
-| Field | Required | Meaning |
-| ----- | -------- | ------- |
-| `name` | yes | Unique (case-insensitively), non-empty, no path separators or control characters. Shown in the Inbox. |
-| `priority` | no | Integer, default `0`. Higher wins. Ties go to the rule declared first in the file. |
-| `match` | yes | Inline table or `[rules.match]` sub-table with at least one matcher; everything listed must apply (AND). |
-| `destination` | yes | Absolute path or a template starting with `{{home}}` (or a drive/root prefix). `/` separators are converted for Windows. Missing folders are created when a file is filed there. |
-| `filename` | no | Template for the name at the destination. Omit to keep the original name. Must not contain `/` or `\`. If a template renders empty, the original name is kept. |
-
-### Matchers
-
-| Matcher | Example | Semantics |
+| Setting | Example | Semantics |
 | ------- | ------- | --------- |
-| `ext` | `["pdf", "docx"]` | Any listed extension, case-insensitive, leading dot optional; single extensions only. |
-| `kind` | `["image", "archive"]` | Any of `image`, `document`, `archive`, `installer`, `audio`, `video`, `code`, `other`. Determined by extension first, with file-signature detection for extensionless or unknown files. |
-| `name_regex` | `"(?i)invoice\|receipt"` | Rust `regex` expression tested against the whole file name (extension included). No lookaround or backreferences. |
-| `name_glob` | `"Screen*shot*"` | Case-insensitive glob against the whole file name. |
-| `size_min` / `size_max` | `"500 KB"`, `"2 GB"` | Inclusive bounds. Plain integers are bytes; strings accept `B`, `KB`, `MB`, `GB`, `TB` (1024-based, decimals allowed like `"1.5 MB"`). |
+| File type: Kinds | Image, Document | Any selected kind: `image`, `document`, `archive`, `installer`, `audio`, `video`, `code`, `other`. Determined by extension first, with file-signature detection for extensionless or unknown files. |
+| File type: Extensions | `pdf, docx` | Any listed extension; leading dots are optional and each entry is a single extension. |
+| Name contains | `invoice` | Literal case-insensitive substring of the whole file name (extension included). |
+| Name matches regex | `(?i)invoice\|receipt` | Rust `regex` expression tested against the whole file name. No lookaround or backreferences. |
+| Name matches glob | `Screen*shot*` | Case-insensitive glob against the whole file name. |
+| Minimum / maximum size | `500 KB`, `2 GB` | Inclusive bounds. Plain integers are bytes; strings accept `B`, `KB`, `MB`, `GB`, `TB` (1024-based, decimals allowed like `1.5 MB`). |
 
-### Templates
+### Destination, renaming, and templates
 
-| Placeholder | `destination` | `filename` | Value |
-| ----------- | :-----------: | :--------: | ----- |
+Choosing a folder stores an absolute path, or `{{home}}/...` when the folder is inside your home directory. The **Add a year subfolder** option appends `{{year}}`. In the raw destination template you can also use `{{month}}` and `{{day}}`; use `{{home}}` for the current user's home directory. Missing folders are created when a file is filed there.
+
+The optional rename template controls the filename at the destination; leave it blank to keep the original name. It must not contain `/` or `\`, and if a template renders empty the original name is kept.
+
+| Placeholder | Destination template | Filename template | Value |
+| ----------- | :------------------: | :---------------: | ----- |
 | `{{home}}` | yes | no | Current user's home directory. |
 | `{{year}}`, `{{month}}`, `{{day}}` | yes | yes | Local date at evaluation time (`2026`, `12`, `21`). |
 | `{{stem}}` | no | yes | Original file stem (`archive.tar` for `archive.tar.gz`). |
 | `{{ext}}` | no | yes | Lowercased original extension without dot (empty if none). |
-| `{{rule}}` | no | yes | The rule's `name`. |
+| `{{rule}}` | no | yes | The rule's name. |
 
-Unknown fields, unknown placeholders or kinds, invalid regex/glob, bad sizes, relative destinations, duplicate names, and empty `match` tables are rejected with an error naming the rule.
+Unknown placeholders or kinds, invalid regex/glob, bad sizes, relative destinations, duplicate names, and rules with no matchers are rejected inline before saving.
 
-### Rules learned with “Always”
+### Rules learned with "Always"
 
-They are appended as ordinary `[[rules]]` entries. Filing `notes.txt` into `~/Notes` produces:
+Learned rules are ordinary rules inserted at the top of the list, so they win. Filing `notes.txt` into `~/Notes` creates **TXT files** matching extension `txt` with destination `{{home}}/Notes`. The destination becomes `{{home}}/...` when the chosen folder is inside your home directory; otherwise it is an absolute path with `/` separators. The rule matches every file with that extension, or every file of that kind when there is no extension (`Image files`), and names get numeric suffixes (`TXT files 2`) on collision. Edit, pause, reorder, or delete it in **Rules** like any other rule.
 
-```toml
-[[rules]]
-name = "TXT files"
-priority = 10
-match = { ext = ["txt"] }
-destination = "{{home}}/Notes"
-```
+### Legacy `rules.toml`
 
-The destination becomes `{{home}}/...` when the chosen folder is inside your home directory; otherwise it is an absolute path with `/` separators. The rule matches every file with that extension, or every file of that kind when there is no extension (`Image files`), and its priority is 10 above the highest rule in the active set (at least 10). Names get numeric suffixes (`TXT files 2`) on collision.
+Older Drift versions stored rules in `rules.toml` next to `settings.json`. On first launch with 0.2.0 or newer, if the rules list is empty and that file exists, Drift imports its rules once (priority order, matchers, destinations, filename templates) and records a migration marker. The file is left untouched and is never read again. If it is malformed, Drift shows a non-blocking warning in **Rules** and continues with the rules in the database; later rule edits clear the warning. New installations start with no rules; create your first rule in **Rules**.
 
 ## settings.json
 
@@ -276,13 +266,13 @@ These preferences are also available in **Settings**. Invalid, blank, or unusabl
 
 | Kind | Windows | macOS | Linux |
 | ---- | ------- | ----- | ----- |
-| Config (`settings.json`, `rules.toml`) | `%APPDATA%\Drift` | `~/Library/Application Support/Drift` | `$XDG_CONFIG_HOME/drift` or `~/.config/drift` |
-| Data (`drift.db`, `logs/`) | `%LOCALAPPDATA%\Drift` | `~/Library/Application Support/Drift` | `$XDG_DATA_HOME/drift` or `~/.local/share/drift` |
+| Config (`settings.json`; legacy `rules.toml` if present) | `%APPDATA%\Drift` | `~/Library/Application Support/Drift` | `$XDG_CONFIG_HOME/drift` or `~/.config/drift` |
+| Data (`drift.db` including rules, `logs/`) | `%LOCALAPPDATA%\Drift` | `~/Library/Application Support/Drift` | `$XDG_DATA_HOME/drift` or `~/.local/share/drift` |
 | Cache (regenerable) | `%LOCALAPPDATA%\Drift` | `~/Library/Caches/Drift` | `$XDG_CACHE_HOME/drift` or `~/.cache/drift` |
 
 Logs are daily files named `drift.YYYY-MM-DD.log` in `<data>/logs`; the newest seven are kept. Set `RUST_LOG=debug` for more detail.
 
-**Backup and upgrade:** quit Drift from the tray first, then copy `rules.toml`, `settings.json`, and `drift.db` (if present, also `drift.db-wal` and `drift.db-shm`) to a safe place. Installed versions share the same data folders, so rules, settings, history, and the inbox carry across upgrades. The database schema upgrades automatically when a newer Drift opens it; older Drift versions refuse to open a newer schema rather than damaging it.
+**Backup and upgrade:** quit Drift from the tray first, then copy `settings.json` and `drift.db` (if present, also `drift.db-wal` and `drift.db-shm`) to a safe place. A legacy `rules.toml` can be kept as a backup too; once imported, rules live in `drift.db`. Installed versions share the same data folders, so rules, settings, history, and the inbox carry across upgrades. The database schema upgrades automatically when a newer Drift opens it; older Drift versions refuse to open a newer schema rather than damaging it.
 
 ## Troubleshooting
 
@@ -292,7 +282,8 @@ Logs are daily files named `drift.YYYY-MM-DD.log` in `<data>/logs`; the newest s
 | GNOME: no tray icon | Install/enable the AppIndicator extension (`gnome-shell-extension-appindicator`), install `libayatana-appindicator3-1`, then log out and back in. `--toggle` works without a tray while Drift is running. |
 | Wayland: want a shortcut | Bind `drift-desktop --toggle` in your desktop's custom shortcuts (see [Wayland](#wayland-and-shortcut-fallback)). |
 | Files don't appear in Inbox | Make sure they are direct children of a watched folder (not inside a subfolder), not on the ignored list (partial-download names, dotfiles, `~$` lock files), and that writing has stopped for about a second. Check the folder isn't marked **Not found**. |
-| Rules file error | Fix the error shown in the Rules tab; Drift keeps using the previous valid rules and clears the alert when the file is valid again. |
+| Import warning in Rules | A legacy `rules.toml` could not be imported. Fix or ignore the warning; Drift continues with the rules in the database, and your next rule edit clears it. |
+| Rule cannot be saved | Fix the inline validation message in the rule editor; duplicate names are rejected case-insensitively. |
 | AppImage won't start | Install FUSE 2 or run it with `--appimage-extract-and-run`. |
 | The window does not appear on Wayland | Open Drift from the tray or configure a desktop shortcut to run `drift-desktop --toggle`. |
 | macOS: "Drift is damaged" or unidentified developer | The build is unsigned: right-click Drift in Applications → **Open** (or allow it under Privacy & Security), not double-click. |
@@ -307,7 +298,7 @@ Logs are daily files named `drift.YYYY-MM-DD.log` in `<data>/logs`; the newest s
 - **Builds are unsigned** (no Windows code-signing certificate, no Apple Developer ID or notarization). macOS needs right-click → Open; Windows may show SmartScreen.
 - **Duplicate detection is lazy and size-gated.** Files are hashed only when another tracked or filed file has the same size, so chips appear asynchronously; zero-byte files are skipped. A silent content rewrite that keeps both size and modification time can keep a cached hash stale. Duplicate chips never block any action.
 - **History keeps the latest 100 moves and trashes** with no search or clear button. `Ctrl+Z` only covers the current session; History Undo works across restarts while the entry is still listed.
-- **“Always” rules are broad**: every file with that extension or kind goes to the chosen folder and the rule outranks existing rules until edited in `rules.toml`.
+- **"Always" rules are broad**: every file with that extension or kind goes to the chosen folder and the rule sits at the top of the list until edited, moved, paused, or deleted in **Rules**.
 - Watching is non-recursive and only new arrivals are queued; files already present when a folder is added stay a silent baseline (but are used for duplicate detection). Editing a baseline file does not queue it. A file that grows forever without a temporary extension stays out of the inbox.
 - Undo refuses rather than overwrite when the original name is occupied or files are missing; undoing several moves that shared a newly created folder can leave that empty folder behind.
 - Desktop notifications depend on the OS allowing alerts. Windows 11's global Notifications toggle and Do Not Disturb can silence every app; Drift shows guidance and a settings shortcut in **Settings → Notifications** but cannot override them. Windows toast buttons are limited to four inline actions; macOS and some Linux notification servers present actions differently.

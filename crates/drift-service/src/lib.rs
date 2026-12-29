@@ -15,7 +15,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 
-use drift_core::{FiledFile, HistoryEntry, InboxItem, RulesState, TrashedFile, WatchedFolder};
+use drift_core::{
+    FiledFile, HistoryEntry, InboxItem, Rule, RuleDraft, RulesState, TrashedFile, WatchedFolder,
+};
 use drift_platform::{PlatformError, TrashOpError};
 use drift_store::{Store, StoreError};
 use thiserror::Error;
@@ -65,7 +67,11 @@ pub enum ServiceError {
     UndoUnavailable { reason: String },
     #[error("only a manually filed file can be turned into a rule")]
     NotManualMove,
-    #[error("could not add a rule: {0}")]
+    #[error("invalid rule: {0}")]
+    InvalidRule(String),
+    #[error("rule {id} was not found")]
+    RuleNotFound { id: i64 },
+    #[error("could not save rule: {0}")]
     RulesWrite(String),
     #[error("the background service is no longer running")]
     EngineStopped,
@@ -98,7 +104,27 @@ pub(crate) enum Command {
     Rules {
         reply: Reply<RulesState>,
     },
-    ReloadRules {
+    CreateRule {
+        draft: RuleDraft,
+        reply: Reply<Rule>,
+    },
+    UpdateRule {
+        id: i64,
+        draft: RuleDraft,
+        reply: Reply<Rule>,
+    },
+    DeleteRule {
+        id: i64,
+        reply: Reply<()>,
+    },
+    MoveRule {
+        id: i64,
+        direction: i32,
+        reply: Reply<()>,
+    },
+    SetRuleEnabled {
+        id: i64,
+        enabled: bool,
         reply: Reply<()>,
     },
     ApproveFile {
@@ -151,8 +177,9 @@ pub struct Library {
 }
 
 impl Library {
-    /// Starts the engine on `store` and returns immediately; startup reconciliation runs
-    /// on the engine thread. `rules_file` is watched for edits and re-read as it changes.
+    /// Starts the engine on `store` and returns immediately; engine startup reconciliation
+    /// runs on the engine thread. `legacy_rules_file` is read once to import old
+    /// `rules.toml` rules into an empty rules table; it is not watched afterwards.
     /// `on_change` is called from the engine thread whenever the inbox, watched folders,
     /// rules, or history change, including an initial snapshot once startup finishes.
     ///
@@ -161,7 +188,7 @@ impl Library {
     pub fn spawn(
         store: Store,
         config: ServiceConfig,
-        rules_file: impl Into<PathBuf>,
+        legacy_rules_file: impl Into<PathBuf>,
         paused: bool,
         on_change: impl Fn(Change) + Send + Sync + 'static,
     ) -> Result<Self, ServiceError> {
@@ -182,7 +209,7 @@ impl Library {
         let engine = engine::Engine::new(
             store,
             config,
-            rules_file.into(),
+            legacy_rules_file.into(),
             home,
             Arc::new(on_change),
             watcher,
@@ -229,14 +256,38 @@ impl Library {
         self.call(|reply| Command::SetPaused { paused, reply })
     }
 
-    /// Active rules, in evaluation order, plus the last load error if one exists.
+    /// Persisted rules, in evaluation order, plus any legacy-import warning.
     pub fn rules(&self) -> Result<RulesState, ServiceError> {
         self.call(|reply| Command::Rules { reply })
     }
 
-    /// Re-reads `rules.toml` immediately. Edits are also picked up automatically.
-    pub fn reload_rules(&self) -> Result<(), ServiceError> {
-        self.call(|reply| Command::ReloadRules { reply })
+    /// Adds a rule at the bottom of the list and re-evaluates pending suggestions.
+    pub fn create_rule(&self, draft: RuleDraft) -> Result<Rule, ServiceError> {
+        self.call(|reply| Command::CreateRule { draft, reply })
+    }
+
+    /// Updates an existing rule in place.
+    pub fn update_rule(&self, id: i64, draft: RuleDraft) -> Result<Rule, ServiceError> {
+        self.call(|reply| Command::UpdateRule { id, draft, reply })
+    }
+
+    /// Deletes a rule.
+    pub fn delete_rule(&self, id: i64) -> Result<(), ServiceError> {
+        self.call(|reply| Command::DeleteRule { id, reply })
+    }
+
+    /// Moves a rule up (`direction < 0`) or down (`direction > 0`).
+    pub fn move_rule(&self, id: i64, direction: i32) -> Result<(), ServiceError> {
+        self.call(|reply| Command::MoveRule {
+            id,
+            direction,
+            reply,
+        })
+    }
+
+    /// Enables or disables a rule without deleting it.
+    pub fn set_rule_enabled(&self, id: i64, enabled: bool) -> Result<(), ServiceError> {
+        self.call(|reply| Command::SetRuleEnabled { id, enabled, reply })
     }
 
     /// Files a pending item using its current rule suggestion. The move is journaled and
@@ -285,9 +336,8 @@ impl Library {
         self.call(|reply| Command::History { reply })
     }
 
-    /// Turns a manual filing into a persistent rule in `rules.toml` matching the file's
-    /// extension (or kind, when there is no extension) to the chosen folder. Returns the
-    /// new rule's name.
+    /// Turns a manual filing into a persistent rule matching the file's extension (or
+    /// kind, when there is no extension) to the chosen folder. Returns the new rule's name.
     pub fn learn_rule_from_operation(&self, operation_id: i64) -> Result<String, ServiceError> {
         self.call(|reply| Command::LearnRuleFromOperation {
             operation_id,

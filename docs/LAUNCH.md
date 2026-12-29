@@ -12,7 +12,7 @@ self-promotion rules before posting.
   "file organizer", "Downloads organizer", or "Hazel alternative for
   Windows/macOS/Linux". Bare "Drift" is ambiguous.
 - **Keywords:** file organizer, auto-organize Downloads folder, desktop file
-  automation, Hazel alternative, Rust desktop app, egui, local-first, rules.toml,
+  automation, Hazel alternative, Rust desktop app, egui, local-first, visual rules,
   Windows, macOS, Linux.
 
 ## Before posting
@@ -22,8 +22,8 @@ self-promotion rules before posting.
 2. A demo GIF or short video at the top of the README will land even harder
    than the static screenshot (`docs/assets/screenshot-inbox.png`): download
    arrives → notification/inbox suggestion → press `Enter` → undo.
-3. Additional screenshots (e.g. Rules, History) with readable text are nice to
-   have; the Inbox screenshot is already in the README.
+3. Additional screenshots (e.g. History) with readable text are nice to
+   have; the Inbox and Rules screenshots are already in the README.
 4. Repository description and topics filled in, and the ready-made social card
    (`docs/assets/social-preview.png`, 1280×640) uploaded under **Settings →
    General → Social preview** (GitHub has no API for that upload).
@@ -38,7 +38,7 @@ self-promotion rules before posting.
 **Body:**
 
 > Drift is a tray app that watches the folders where downloads and screenshots
-> pile up, matches new files against rules in a plain `rules.toml`, and suggests
+> pile up, matches new files against rules you manage in the app, and suggests
 > where each file should go. Nothing moves until you press Enter (or click File
 > in the notification). Every move and trash is journaled and undoable, name
 > collisions become numbered copies, and identical files are flagged with
@@ -52,8 +52,8 @@ self-promotion rules before posting.
 >
 > Installers for all three platforms are on the Releases page. Builds are
 > currently unsigned, so Windows SmartScreen and macOS Gatekeeper will ask for
-> the usual confirmation. I would especially value feedback on the rules file
-> format, the notification actions, and any platform rough edges.
+> the usual confirmation. I would especially value feedback on the rule editor
+> workflow, the notification actions, and any platform rough edges.
 >
 > Source and install notes: https://github.com/juliusechndr/drift
 
@@ -61,7 +61,7 @@ self-promotion rules before posting.
 
 > A few details HN tends to ask about:
 >
-> - Local-only: SQLite database, `settings.json`, and `rules.toml` in the
+> - Local-only: SQLite database (including rules) and `settings.json` in the
 >   platform config/data folders; no cloud, account, or telemetry.
 > - Native Rust/egui window and tray app; no Electron or WebView2.
 > - macOS is tray-only; Linux Wayland has no global hotkey (use the tray or a
@@ -82,13 +82,13 @@ Posting the same text to many subs on the same day gets filtered as spam.
 
 > I have been building Drift, a tray app that watches folders like Downloads
 > and Desktop and suggests where new files should go based on rules in
-> `rules.toml`. It is a native Rust/egui app with no browser runtime, and it
+> manage in the app. It is a native Rust/egui app with no browser runtime, and it
 > runs on Windows, macOS, and Linux.
 >
 > Some implementation details that might be interesting here:
 >
-> - Plain-text rule engine with extension/kind/glob/regex/size matchers and
->   template destinations.
+> - Built-in visual rule editor with file type, extension, name, and size matchers,
+>   regex/glob advanced options, and template destinations.
 > - BLAKE3 duplicate detection, hashing only same-size candidates on a
 >   background worker.
 > - Every move/trash is recorded in SQLite and undoable, including across
@@ -98,7 +98,7 @@ Posting the same text to many subs on the same day gets filtered as spam.
 >   global hotkey.
 > - CI builds, lints, tests, and packages all three platforms.
 >
-> Installers are on the Releases page; the code and rule-format docs are in the
+> Installers are on the Releases page; the code and docs are in the
 > repo: https://github.com/juliusechndr/drift
 >
 > Feedback on the rule format, Rust architecture, or packaging is welcome.
@@ -113,8 +113,8 @@ Posting the same text to many subs on the same day gets filtered as spam.
 > and a simple inbox-style review on macOS.
 >
 > It sits in the tray, watches folders like Downloads and Desktop, and suggests
-> where each new file should go using rules in a plain `rules.toml` (extension,
-> file kind, filename pattern, size). Nothing moves until you approve it, every
+> where each new file should go using rules you manage in the app (file type,
+> extensions, name, size, and more). Nothing moves until you approve it, every
 > move/trash can be undone, duplicate files are flagged, and manual choices can
 > be turned into rules.
 >
@@ -131,14 +131,14 @@ Posting the same text to many subs on the same day gets filtered as spam.
 **Short description:**
 
 > Drift watches your Downloads, Desktop, and screenshot folders and suggests
-> where each new file should go using rules you can read and edit. Approve with
+> where each new file should go using rules you can edit in the app. Approve with
 > Enter, undo anything, and keep everything local on Windows, macOS, or Linux.
 
 **First comment:**
 
 > Hi Product Hunt! Drift is a tray app for people whose Downloads folder is a
 > mess. Instead of silently moving files, it shows each new arrival with a
-> suggested destination from your `rules.toml`; press Enter to file it, `e` to
+> suggested destination from your saved rules; press Enter to file it, `e` to
 > pick another folder, or ignore it. Every action is undoable, collisions never
 > overwrite, and duplicate files are detected by content hash.
 >
@@ -149,8 +149,8 @@ Posting the same text to many subs on the same day gets filtered as spam.
 ## X / Mastodon / Bluesky
 
 > Drift is a local, open-source file organizer for Windows, macOS, and Linux. It
-> watches Downloads/Desktop, suggests where each new file should go via plain
-> `rules.toml`, and only moves files when you say so. Undoable, duplicate-aware,
+> watches Downloads/Desktop, suggests where each new file should go via rules
+> you manage in the app, and only moves files when you say so. Undoable, duplicate-aware,
 > native Rust/egui. Installers in Releases:
 > https://github.com/juliusechndr/drift
 
