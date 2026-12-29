@@ -22,9 +22,8 @@ pub fn show(toast: Toast, events: Sender<AppEvent>) {
 
             // Freedesktop servers use the special "default" key for body clicks,
             // and macOS remaps the first dropdown action to its main button.
-            if let Some(default) = toast.default_action {
+            if toast.default_action.is_some() {
                 notification.action("default", "Review in Drift");
-                let _ = default;
             }
             for button in &toast.buttons {
                 notification.action(&button.action.key(), &button.label);
@@ -34,7 +33,7 @@ pub fn show(toast: Toast, events: Sender<AppEvent>) {
                 Ok(handle) => {
                     tracing::info!(title = %toast.title, "notification shown");
                     let default_action = toast.default_action;
-                    let _ = handle.wait_for_response(|response| {
+                    let _ = handle.wait_for_response(|response: &NotificationResponse| {
                         let action = match response {
                             NotificationResponse::Default => default_action,
                             NotificationResponse::Action(key) if key == "default" => default_action,
