@@ -76,6 +76,16 @@ background-app = true
 minimum-system-version = "10.15"
 info-plist-path = "../../../apps/desktop/native/Info.plist"
 
+[package.metadata.packager.nsis]
+installer-icon = "icons/icon.ico"
+# Explorer caches the old exe icon across in-place upgrades; refresh it once
+# the installer finishes so Start Menu and taskbar icons update immediately.
+preinstall-section = '''
+Function .onGUIEnd
+  System::Call 'shell32::SHChangeNotify(i 0x2000, i 5, w "$INSTDIR\drift-desktop.exe", p 0)'
+FunctionEnd
+'''
+
 [package.metadata.packager.deb]
 depends = [
     "libgtk-3-0",

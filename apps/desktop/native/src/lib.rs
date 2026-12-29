@@ -80,6 +80,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(error) = notify::prepare() {
         tracing::warn!(%error, "could not register desktop notifications");
     }
+    #[cfg(windows)]
+    refresh_windows_icon_cache();
     let (native, hotkey_registered) =
         NativeRuntime::create(&settings.hotkey, settings.paused, false, instance_listener);
     let (change_tx, change_rx) = mpsc::channel();
@@ -122,6 +124,28 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }),
     )?;
     Ok(())
+}
+
+/// Refreshes Windows' shell icon cache for this executable. Upgrades replace the
+/// exe in place, and Explorer otherwise keeps showing the previous (possibly
+/// blank) taskbar/Start Menu icon from its cache.
+#[cfg(windows)]
+fn refresh_windows_icon_cache() {
+    use windows::Win32::UI::Shell::{SHCNE_UPDATEITEM, SHCNF_PATHW, SHChangeNotify};
+
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let path = exe.to_string_lossy().into_owned();
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        SHChangeNotify(
+            SHCNE_UPDATEITEM,
+            SHCNF_PATHW,
+            Some(wide.as_ptr().cast()),
+            None,
+        );
+    }
 }
 
 #[cfg(windows)]

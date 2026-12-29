@@ -20,7 +20,10 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
-use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+use windows::Win32::UI::Shell::{
+    IShellLinkW, SHCNE_UPDATEITEM, SHCNF_PATHW, SHChangeNotify,
+    SetCurrentProcessExplicitAppUserModelID, ShellLink,
+};
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, PWSTR};
 use winreg::RegKey;
 use winreg::enums::HKEY_CURRENT_USER;
@@ -63,6 +66,10 @@ static REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
 /// Registers the per-user shortcut, AppUserModelID metadata and protocol handler.
 /// Uses a short-lived STA thread so callers never need to worry about COM state.
 pub fn prepare() -> Result<(), String> {
+    let identity = identity();
+    let aumid = wide(identity.aumid);
+    unsafe { SetCurrentProcessExplicitAppUserModelID(PCWSTR(aumid.as_ptr())) }
+        .map_err(|error| format!("could not set Drift's app identity: {error}"))?;
     REGISTERED
         .get_or_init(|| {
             std::thread::Builder::new()
@@ -141,12 +148,12 @@ fn notification_icon_path() -> Option<PathBuf> {
     let dir = PathBuf::from(local).join("Drift");
     std::fs::create_dir_all(&dir).ok()?;
     let name = if cfg!(debug_assertions) {
-        "drift-notify-dev.ico"
+        "drift-notify-dev.png"
     } else {
-        "drift-notify.ico"
+        "drift-notify.png"
     };
     let path = dir.join(name);
-    let bytes = include_bytes!("../../icons/icon.ico");
+    let bytes = include_bytes!("../../icons/icon.png");
     if std::fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) {
         std::fs::write(&path, bytes).ok()?;
     }
@@ -176,11 +183,10 @@ fn write_shortcut(
     let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)? };
     let exe_w = wide(exe);
     let desc_w = wide(display_name);
-    let icon_w = wide(&format!("{exe},0"));
     unsafe {
         link.SetPath(PCWSTR(exe_w.as_ptr()))?;
         link.SetDescription(PCWSTR(desc_w.as_ptr()))?;
-        link.SetIconLocation(PCWSTR(icon_w.as_ptr()), 0)?;
+        link.SetIconLocation(PCWSTR(exe_w.as_ptr()), 0)?;
     }
 
     let store: IPropertyStore = link.cast()?;
@@ -197,7 +203,18 @@ fn write_shortcut(
 
     let persist: IPersistFile = link.cast()?;
     let path_w = wide(&path.to_string_lossy());
-    unsafe { persist.Save(PCWSTR(path_w.as_ptr()), true) }
+    let result = unsafe { persist.Save(PCWSTR(path_w.as_ptr()), true) };
+    if result.is_ok() {
+        unsafe {
+            SHChangeNotify(
+                SHCNE_UPDATEITEM,
+                SHCNF_PATHW,
+                Some(path_w.as_ptr().cast()),
+                None,
+            );
+        }
+    }
+    result
 }
 
 fn propvariant_string(text: &str) -> windows::core::Result<PROPVARIANT> {

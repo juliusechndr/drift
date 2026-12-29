@@ -7,6 +7,8 @@ All notable changes to Drift are listed here. The format follows [Keep a Changel
 ### Fixed
 
 - Windows titlebar and taskbar icon: load both icon sizes directly from the embedded executable resource after window creation, and stop eframe from replacing them with its default icon.
+- Windows Start Menu and taskbar icon resolution: set the explicit AppUserModelID before opening windows, register a PNG `IconUri`, and write a valid shortcut icon location (without a stray `,0` suffix).
+- Refresh Explorer's shell icon cache for the executable and Start Menu shortcut, and include the Drift icon on the installer plus a shell refresh after installation.
 
 ## [0.1.1] - 2026-12-29
 
