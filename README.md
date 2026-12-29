@@ -1,6 +1,6 @@
 # Drift — a calm inbox for your Downloads folder
 
-![Drift — a calm inbox for your Downloads folder](docs/assets/social-preview.png)
+![Drift inbox showing rule suggestions for new files in your Downloads folder](docs/assets/screenshot-inbox.png)
 
 **Drift is a local, rule-based file organizer for Windows, macOS, and Linux.** It lives in your tray or menu bar and watches the folders where downloads, screenshots, and documents pile up — Downloads, Desktop, a synced folder. When a new file finishes arriving, Drift matches it against your rules and suggests where it should go. Nothing moves without your approval, collisions never overwrite anything, and every move or trash can be undone. When no rule fits, pick a folder once and Drift offers to remember the choice as a rule.
 

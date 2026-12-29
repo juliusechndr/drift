@@ -19,9 +19,11 @@ self-promotion rules before posting.
 
 1. Green CI on `main` and a tagged release with working Windows, macOS, and
    Linux installers attached.
-2. A 10–20 second demo GIF or short video at the top of the README:
-   download arrives → notification/inbox suggestion → press `Enter` → undo.
-3. 2–3 screenshots (Inbox, Rules, History) with readable text.
+2. A demo GIF or short video at the top of the README will land even harder
+   than the static screenshot (`docs/assets/screenshot-inbox.png`): download
+   arrives → notification/inbox suggestion → press `Enter` → undo.
+3. Additional screenshots (e.g. Rules, History) with readable text are nice to
+   have; the Inbox screenshot is already in the README.
 4. Repository description and topics filled in, and the ready-made social card
    (`docs/assets/social-preview.png`, 1280×640) uploaded under **Settings →
    General → Social preview** (GitHub has no API for that upload).
