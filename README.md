@@ -1,8 +1,18 @@
-# Drift
+# Drift — a calm inbox for your Downloads folder
 
-A calm inbox for the files that pile up on your desktop.
+![Drift — a calm inbox for your Downloads folder](docs/assets/social-preview.png)
 
-Drift lives in your tray or menu bar and watches the folders where downloads and screenshots accumulate. When a new file finishes arriving, Drift matches it against your rules and suggests where it should go. Nothing moves without your approval, collisions never overwrite anything, and every move or trash can be undone. When no rule fits, pick a folder once and Drift offers to remember the choice as a rule.
+**Drift is a local, rule-based file organizer for Windows, macOS, and Linux.** It lives in your tray or menu bar and watches the folders where downloads, screenshots, and documents pile up — Downloads, Desktop, a synced folder. When a new file finishes arriving, Drift matches it against your rules and suggests where it should go. Nothing moves without your approval, collisions never overwrite anything, and every move or trash can be undone. When no rule fits, pick a folder once and Drift offers to remember the choice as a rule.
+
+## Why Drift?
+
+- **Private and local-first.** No account, cloud service, or telemetry — your files, suggestions, and rules stay on your machine.
+- **Rules you can read and edit.** Suggestions come from a plain `rules.toml`: match by extension, file kind, filename pattern, or size, and route files with `{{home}}`/`{{year}}` destination templates.
+- **Suggest, then approve.** New files wait in an Inbox until you press `Enter`, choose a folder, or ignore them. Manual choices can be remembered with one click as a rule.
+- **Safe by design.** Every move and trash is journaled and undoable (including across restarts), name collisions become numbered copies instead of overwriting, and byte-identical duplicates are flagged with BLAKE3.
+- **Native and fast.** Built in Rust with egui for Windows, macOS, and Linux (X11 and Wayland), with no Electron, WebView2, or browser runtime.
+
+Looking for a Hazel alternative on Windows or Linux — or a simpler, open-source, plain-text-rules file organizer on macOS? Drift is built for that: rule-based file automation with a keyboard-driven inbox and undo.
 
 > **Status: M4 complete — platform hardening.** Rules suggest destinations; press `Enter` to file, `e` to choose any folder and optionally **Always** to learn a rule, `Delete` to move a file to the Trash, and `Ctrl+Z` or the **History** tab to undo. Byte-identical files are flagged automatically. Windows, macOS, and Linux installers are configured and built by CI (see [Install](#install)). For architecture, packaging internals, and release steps, see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
@@ -309,4 +319,4 @@ Logs are daily files named `drift.YYYY-MM-DD.log` in `<data>/logs`; the newest s
 
 Build instructions, architecture, testing, packaging, CI, and release steps are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). Release highlights are in [CHANGELOG.md](CHANGELOG.md).
 
-[MIT](LICENSE)
+[GPL-3.0](LICENSE)
