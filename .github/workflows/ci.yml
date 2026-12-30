@@ -74,11 +74,13 @@ jobs:
               target/release/bundle/*.deb
               target/release/bundle/*.AppImage
               target/release/bundle/*.tar.gz
+              target/release/bundle/*.sig
           - label: windows-x64
             os: windows-latest
             artifact: drift-windows-x64
             paths: |
               target/release/bundle/*.exe
+              target/release/bundle/*.sig
           - label: macos
             # Intel runners avoid the congested arm64 queue; the resulting x64
             # DMG also runs on Apple Silicon through Rosetta 2.
@@ -86,6 +88,8 @@ jobs:
             artifact: drift-macos
             paths: |
               target/release/bundle/*.dmg
+              target/release/bundle/*.app.tar.gz
+              target/release/bundle/*.sig
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -109,7 +113,7 @@ jobs:
           key: bundle-${{ matrix.label }}
 
       - name: Install cargo-packager
-        run: cargo install cargo-packager --locked
+        run: cargo install cargo-packager --version 0.11.8 --locked
 
       # cargo-packager 0.11.8 downloads its AppRun helper with mode 0764, which
       # the current appimagetool rejects (it requires at least 0755). Pre-seed
@@ -124,8 +128,41 @@ jobs:
             -o "$tools/AppRun-x86_64"
           chmod 755 "$tools/AppRun-x86_64"
 
-      # Builds native installers/app bundles; signing can be configured later.
+      # Tagged releases sign every bundle with the updater's minisign key, which
+      # also produces the .sig files and macOS .app.tar.gz consumed by the
+      # in-app updater. Non-tag builds stay unsigned previews.
+      - name: Validate and enable update signing
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          PRIVATE_KEY: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY }}
+          PRIVATE_KEY_PASSWORD: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD }}
+          UPDATE_PUBKEY: ${{ vars.DRIFT_UPDATE_PUBKEY }}
+        run: |
+          if [ -z "$PRIVATE_KEY" ] || [ -z "$UPDATE_PUBKEY" ]; then
+            echo "::error::Tagged releases require CARGO_PACKAGER_SIGN_PRIVATE_KEY and the DRIFT_UPDATE_PUBKEY repository variable."
+            exit 1
+          fi
+          {
+            echo 'CARGO_PACKAGER_SIGN_PRIVATE_KEY<<__DRIFT_SECRET__'
+            printf '%s\n' "$PRIVATE_KEY"
+            echo '__DRIFT_SECRET__'
+            echo 'CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD<<__DRIFT_SECRET__'
+            printf '%s\n' "$PRIVATE_KEY_PASSWORD"
+            echo '__DRIFT_SECRET__'
+          } >> "$GITHUB_ENV"
+
+      - name: Remove stale installers
+        shell: bash
+        run: |
+          rm -f target/release/bundle/*.exe target/release/bundle/*.msi \
+            target/release/bundle/*.dmg target/release/bundle/*.AppImage \
+            target/release/bundle/*.deb target/release/bundle/*.tar.gz \
+            target/release/bundle/*.sig
+
       - name: Build installers
+        env:
+          DRIFT_UPDATE_PUBKEY: ${{ vars.DRIFT_UPDATE_PUBKEY }}
         run: cargo packager --release --packages drift-desktop
 
       - name: Upload installers
@@ -144,11 +181,33 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Check tag matches workspace version
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$version" != "$tag" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version."
+            exit 1
+          fi
+
       - name: Download installers
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
+
+      - name: Generate update manifest
+        shell: bash
+        run: |
+          python3 scripts/generate-update-manifest.py \
+            --version "${GITHUB_REF_NAME#v}" \
+            --repository "$GITHUB_REPOSITORY" \
+            --assets release-assets \
+            --output release-assets/latest.json
+          cat release-assets/latest.json
 
       - name: List release assets
         run: find release-assets -type f -printf '%P\n' | sort

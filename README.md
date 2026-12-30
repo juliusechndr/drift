@@ -6,7 +6,7 @@
 
 ## Why Drift?
 
-- **Private and local-first.** No account, cloud service, or telemetry - your files, suggestions, and rules stay on your machine.
+- **Private and local-first.** No account, cloud service, or telemetry - your files, suggestions, and rules stay on your machine. Automatic update checks contact GitHub Releases and can be turned off in Settings.
 - **Rules you can edit in the app.** Build rules visually: match by file type, extension, part of the name, size, or a filename pattern, and send matches to a folder (with an optional year subfolder). Advanced options include regex, glob, renaming, and `{{home}}`/`{{year}}` destination templates.
 - **Suggest, then approve.** New files wait in an Inbox until you press `Enter`, choose a folder, or ignore them. Manual choices can be remembered with one click as a rule.
 - **Safe by design.** Every move and trash is journaled and undoable (including across restarts), name collisions become numbered copies instead of overwriting, and byte-identical duplicates are flagged with BLAKE3.
@@ -14,7 +14,7 @@
 
 Looking for a Hazel alternative on Windows or Linux — or a simpler, open-source, rule-based file organizer on macOS? Drift is built for that: rule-based file automation with a keyboard-driven inbox and undo.
 
-> **Status: M4 complete — platform hardening.** Rules suggest destinations; press `Enter` to file, `e` to choose any folder and optionally **Always** to learn a rule, `Delete` to move a file to the Trash, and `Ctrl+Z` or the **History** tab to undo. Byte-identical files are flagged automatically. Windows, macOS, and Linux installers are configured and built by CI (see [Install](#install)). For architecture, packaging internals, and release steps, see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+> **Status: 0.2.1 — in-app updates.** Rules suggest destinations; press `Enter` to file, `e` to choose any folder and optionally **Always** to learn a rule, `Delete` to move a file to the Trash, and `Ctrl+Z` or the **History** tab to undo. Byte-identical files are flagged automatically. Installed Windows copies, macOS app bundles, and Linux AppImages can download, verify, and install new releases from GitHub; see [Updates](#updates). Windows, macOS, and Linux installers are built by CI (see [Install](#install)). For architecture, packaging internals, and release steps, see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 ## Install
 
@@ -26,7 +26,19 @@ Installers are produced by the release workflow when a version tag (`v*`) is pus
 | macOS 10.15+ | `Drift_*.dmg` | Intel x64 build (runs on Apple Silicon via Rosetta 2). Not signed or notarized: the first launch needs **right-click → Open** (or System Settings → Privacy & Security → Open Anyway). Tray-only: no Dock icon. |
 | Linux x86_64 | `.deb`, `.AppImage`, or Pacman archive | `.deb` for Debian/Ubuntu; AppImage for other distributions. |
 
-> Builds are unsigned. Windows may show a SmartScreen warning ("More info → Run anyway"); macOS Gatekeeper needs the right-click → Open step above. Verify you downloaded installers from this repository's Releases page.
+> Builds are unsigned. Windows may show a SmartScreen warning ("More info → Run anyway"); macOS Gatekeeper needs the right-click → Open step above. Verify you downloaded installers from this repository's Releases page. In-app updates are signed separately by Drift's update key; this does not remove those operating-system warnings.
+
+### Updates
+
+Drift 0.2.1 and newer can update themselves from this repository's GitHub Releases:
+
+- **Automatic updates** are on by default in release builds. Shortly after launch, and then once every 24 hours, Drift checks GitHub for a newer release and downloads the matching signed package in the background. When it is verified, an **Update ready** banner appears; choose **Install and restart** when convenient. Drift never installs or restarts without that confirmation.
+- **Manual check:** **Settings → About → Check for updates** works even when automatic updates are off. Automatic checks can be turned off with the **Automatic updates** switch in Settings.
+- **Supported installations:** an installed Windows copy, a macOS `Drift.app` in Applications or `~/Applications` (not one running from the DMG), and the Linux AppImage. Installations in `/Applications` may ask for an administrator password.
+- **Package-manager installs:** the Linux `.deb` and Pacman archives, development builds, and portable copies are not replaced in place. They show **View release** instead, so updates remain under your package manager or manual control.
+- **One-time install:** Drift 0.2.0 and older do not contain the updater. Install 0.2.1 manually once; automatic updates start with the next release after that.
+
+Automatic update checks contact GitHub Releases (`latest.json` and release assets). They are not telemetry and do not upload your files or activity. Downloads are verified against Drift's embedded update signing key before they can be installed. Rules, folders, history, and settings live outside the program files, so an update leaves them untouched.
 
 ### Windows
 
@@ -248,7 +260,8 @@ Stored in the config folder (`%APPDATA%\Drift\settings.json` on Windows):
   "paused": false,
   "theme": null,
   "systemAccent": true,
-  "notifications": true
+  "notifications": true,
+  "autoUpdate": true
 }
 ```
 
@@ -259,6 +272,7 @@ Stored in the config folder (`%APPDATA%\Drift\settings.json` on Windows):
 | `theme` | `null` follows the OS light/dark appearance live; `"light"` or `"dark"` pins an explicit mode. |
 | `systemAccent` | `true` follows the desktop accent colour; `false` uses Drift's own accent. Either way Drift derives contrast-safe text and control colours for the active mode. |
 | `notifications` | Show desktop notifications for new arrivals while the window is hidden or unfocused. |
+| `autoUpdate` | Check GitHub for releases and download updates in the background. When on, Drift still asks before installing and restarting. |
 
 These preferences are also available in **Settings**. Invalid, blank, or unusable hotkeys fall back to the default. A file that is not valid JSON is renamed to `settings.json.invalid` and defaults are used. Launch-at-login is stored by the OS, not in this file.
 
@@ -272,7 +286,7 @@ These preferences are also available in **Settings**. Invalid, blank, or unusabl
 
 Logs are daily files named `drift.YYYY-MM-DD.log` in `<data>/logs`; the newest seven are kept. Set `RUST_LOG=debug` for more detail.
 
-**Backup and upgrade:** quit Drift from the tray first, then copy `settings.json` and `drift.db` (if present, also `drift.db-wal` and `drift.db-shm`) to a safe place. A legacy `rules.toml` can be kept as a backup too; once imported, rules live in `drift.db`. Installed versions share the same data folders, so rules, settings, history, and the inbox carry across upgrades. The database schema upgrades automatically when a newer Drift opens it; older Drift versions refuse to open a newer schema rather than damaging it.
+**Backup and upgrade:** quit Drift from the tray first, then copy `settings.json` and `drift.db` (if present, also `drift.db-wal` and `drift.db-shm`) to a safe place. A legacy `rules.toml` can be kept as a backup too; once imported, rules live in `drift.db`. Installed versions share the same data folders, so rules, settings, history, and the inbox carry across upgrades, including in-app updates. The database schema upgrades automatically when a newer Drift opens it; older Drift versions refuse to open a newer schema rather than damaging it.
 
 ## Troubleshooting
 
@@ -285,6 +299,9 @@ Logs are daily files named `drift.YYYY-MM-DD.log` in `<data>/logs`; the newest s
 | Import warning in Rules | A legacy `rules.toml` could not be imported. Fix or ignore the warning; Drift continues with the rules in the database, and your next rule edit clears it. |
 | Rule cannot be saved | Fix the inline validation message in the rule editor; duplicate names are rejected case-insensitively. |
 | AppImage won't start | Install FUSE 2 or run it with `--appimage-extract-and-run`. |
+| Update shows **View release** instead of installing | In-app installs are limited to installed Windows copies, macOS app bundles outside the DMG, and Linux AppImages. Use your package manager or download the release manually; 0.2.0 and older also need one manual install of 0.2.1. |
+| macOS asks for a password while updating | Replacing `Drift.app` in `/Applications` needs an administrator password; moving Drift to `~/Applications` avoids the prompt. |
+| Update download or install fails | Open **Settings → About** for the error and **Try again** / **Try download again**, or use **GitHub releases** to install manually. |
 | The window does not appear on Wayland | Open Drift from the tray or configure a desktop shortcut to run `drift-desktop --toggle`. |
 | macOS: "Drift is damaged" or unidentified developer | The build is unsigned: right-click Drift in Applications → **Open** (or allow it under Privacy & Security), not double-click. |
 | macOS: Undo says restoring from the Trash isn't supported | Use Finder's **Put Back** for trashed files. Moves still undo normally. |
@@ -295,7 +312,9 @@ Logs are daily files named `drift.YYYY-MM-DD.log` in `<data>/logs`; the newest s
 
 - **Wayland has no global hotkey.** Use the tray or a desktop shortcut running `drift-desktop --toggle`; the window explains this limitation.
 - **macOS cannot restore trashed files through Drift.** Trashing works; use Finder's **Put Back** to undo it. Undo for moves works normally.
-- **Builds are unsigned** (no Windows code-signing certificate, no Apple Developer ID or notarization). macOS needs right-click → Open; Windows may show SmartScreen.
+- **Builds are unsigned** (no Windows code-signing certificate, no Apple Developer ID or notarization). macOS needs right-click → Open; Windows may show SmartScreen. The minisign key used to verify in-app update packages is separate from operating-system code signing.
+- **In-app updates cover installed Windows copies, macOS app bundles, and Linux AppImages only.** Linux `.deb` and Pacman installs, development builds, portable Windows copies, and apps run from a DMG fall back to **View release**. A failed download or install shows the error with retry and **GitHub releases** options. Drift 0.2.0 and older must be updated to 0.2.1 manually once before in-app updates can run.
+- **Automatic update checks contact GitHub Releases** shortly after launch and every 24 hours, and download a compatible update in the background when one is available. No files or usage data are sent; turn off **Automatic updates** in Settings to prevent these checks. Installing and restarting still requires confirmation.
 - **Duplicate detection is lazy and size-gated.** Files are hashed only when another tracked or filed file has the same size, so chips appear asynchronously; zero-byte files are skipped. A silent content rewrite that keeps both size and modification time can keep a cached hash stale. Duplicate chips never block any action.
 - **History keeps the latest 100 moves and trashes** with no search or clear button. `Ctrl+Z` only covers the current session; History Undo works across restarts while the entry is still listed.
 - **"Always" rules are broad**: every file with that extension or kind goes to the chosen folder and the rule sits at the top of the list until edited, moved, paused, or deleted in **Rules**.

@@ -15,6 +15,7 @@ drift-platform.workspace = true
 drift-service.workspace = true
 drift-store.workspace = true
 auto-launch = "0.6"
+cargo-packager-updater = "=0.2.3"
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 global-hotkey = "0.11"
 image = { version = "0.25", default-features = false, features = ["png"] }

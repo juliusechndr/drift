@@ -69,10 +69,11 @@ or JavaScript build step.
 | `crates/drift-platform` | OS helpers: per-user directories, atomic settings/text writes, file probing (`infer`), streaming BLAKE3 hashing, recycle-bin move/restore (`trash`), unique-name planning, no-replace moves with cross-volume copy fallback, empty-directory helpers. |
 | `crates/drift-store` | SQLite via bundled `rusqlite` (WAL, foreign keys, `user_version` migrations to v5, refuses newer schemas). Tables: `watched_folders`, `files` (baseline/pending with tokens and lazy `content_hash`), `suggestions`, `operations` (journal kinds `move`/`trash`, states `pending`/`done`/`undone`/`failed`), `filed_files` (filed-copy index for duplicates), `rules` (ordered database rules), `meta`. |
 | `crates/drift-service` | The `drift-engine` thread plus one `drift-hash` worker: store, `notify` watcher (watched folders only), database rules loading/CRUD, stability gate, suggestions, duplicates, approve/manual-file/ignore/trash, generic undo, rule learning, history, crash recovery, reconciliation. Exposes `Library`. See [its README](../crates/drift-service/README.md). |
-| `apps/desktop/native` | Native Rust/egui desktop app: UI, theme/font tokens, tray, global hotkey, native folder picker, autostart, logging, and service adapter. Key modules: `ui.rs` (views and interaction), `theme.rs` (contrast-derived palettes and bundled fonts), `events.rs` (notification actions, protocol URIs, single-instance commands), `notify.rs` plus `notify/windows.rs` and `notify/other.rs`. |
+| `apps/desktop/native` | Native Rust/egui desktop app: UI, theme/font tokens, tray, global hotkey, native folder picker, autostart, logging, service adapter, and in-app updates. Key modules: `ui.rs` (views and interaction), `updates.rs` (update check, download, verification, install handoff), `theme.rs` (contrast-derived palettes and bundled fonts), `events.rs` (notification actions, protocol URIs, single-instance commands), `notify.rs` plus `notify/windows.rs` and `notify/other.rs`. |
 | `apps/desktop/native/Info.plist` | macOS-only keys merged into the app bundle (`LSUIElement` for a tray-only accessory app). |
 | `apps/desktop/native/Cargo.toml` | Native UI dependencies and cargo-packager bundle metadata. |
-| `.github/workflows/ci.yml` | Three-OS tests, installer builds on main/tags/manual runs, tag-triggered GitHub Release. |
+| `.github/workflows/ci.yml` | Three-OS tests, installer builds on main/tags/manual runs, signed update artifacts on tags, tag-triggered GitHub Release. |
+| `scripts/generate-update-manifest.py` | Builds the `latest.json` manifest from signed release assets for the in-app updater. |
 | `docs/DEVELOPMENT.md` | This guide. |
 
 ## Architecture and flows
@@ -177,6 +178,57 @@ rules table is empty, and the legacy `rules.toml` exists, the engine imports it 
 and templates and leaving the old file untouched. Import errors are reported through
 `RulesState.error` without blocking startup. The config directory is not watched for rule
 edits and there is no runtime `rules.toml` hot reload.
+### In-app updates
+
+Release builds compiled with a `DRIFT_UPDATE_PUBKEY` environment variable use
+`cargo-packager-updater` (pinned to `=0.2.3` to match cargo-packager `0.11.8`) to
+check the manifest at
+`https://github.com/juliusechndr/drift/releases/latest/download/latest.json`,
+download the entry for the current `OS-ARCH`, verify its minisign signature with
+the embedded public key, and install it. The public key is compiled in with
+`option_env!("DRIFT_UPDATE_PUBKEY")`; a build without it (local development,
+forks) falls back to checking the GitHub Releases API and showing **View
+release** instead of installing. Automatic background checks run only when the
+build is a release build with a configured key.
+
+The update flow lives in `updates.rs` and `ui.rs`:
+
+- **Checking:** about eight seconds after startup, then every 24 hours. Manual
+  **Check for updates** works even when `autoUpdate` is disabled. Checks run on
+  a worker thread; automatic failures are logged and stay quiet, while manual
+  failures appear in Settings → About.
+- **Downloading:** when automatic updates are enabled, a compatible update is
+  downloaded and signature-verified in the background. Progress is reported to
+  the UI. With automatic updates off, the user first chooses **Download update**.
+  The verified bytes stay in memory; they are not written to disk before
+  installation.
+- **Installing:** once verified, **Update ready** appears in Settings → About
+  and as a banner on other tabs. **Install and restart** asks for confirmation
+  (warning if the rule editor has an unsaved draft). The UI then closes
+  cleanly, dropping `Backend`/`Library` so the engine, database, watcher, tray,
+  hotkey, and single-instance listener stop.
+- **Platform handoffs:** on Windows, `main` runs the verified NSIS installer
+  in passive mode (`/P /R`) after `run_native` returns and the app has been
+  dropped; the installer upgrades the per-user install and relaunches Drift. On
+  macOS and Linux, a worker calls `Update::install` while the app is still
+  running (so administrator prompts and failures can still be shown), then the
+  UI closes and `main` spawns the replacing executable with `--hidden` after the
+  old app has been dropped.
+- **Eligibility:** Windows requires the running executable to be in the
+  registered uninstall location (`Drift`). macOS requires a `.app` bundle that
+  is not under `/Volumes` or `AppTranslocation`. Linux requires `APPIMAGE` to
+  point at an existing file. Debug builds never install. Everything else gets
+  **View release** with a platform-specific explanation. Linux `.deb` and
+  Pacman installs are intentionally package-manager managed.
+
+The update signing key is a minisign key handled by cargo-packager. It is
+separate from OS code signing (which is still not configured). Published
+`cargo-packager-updater 0.2.3` verifies the signature of the artifact but does
+not bind the release version into the signed comment; an attacker who controls
+the release channel without the signing key could therefore only replay an
+older legitimately signed package as a downgrade, not install arbitrary code.
+Upstream's newer signed-version binding is a future hardening step.
+
 ## Desktop app, hotkey, and tray
 
 The egui window is hidden at startup while Drift remains in the tray. Running
@@ -251,11 +303,48 @@ window is hidden.
 ## Packaging and releasing
 
 The native binary and installer metadata live in `apps/desktop/native/Cargo.toml` under
-`package.metadata.packager`. The project uses [cargo-packager](https://github.com/crabnebula-dev/cargo-packager):
-Linux builds produce Debian/AppImage/Pacman packages, Windows builds produce an NSIS
-installer, and macOS builds produce an app bundle and DMG. macOS uses the existing
-`Info.plist` to hide the app from the Dock. Builds are unsigned unless signing is configured.
-Runtime data remains in the same per-user config, data, and cache directories.
+`package.metadata.packager`. The project uses [cargo-packager](https://github.com/crabnebula-dev/cargo-packager),
+pinned in CI to `0.11.8` to match `cargo-packager-updater = "=0.2.3"`. Linux builds produce
+Debian/AppImage/Pacman packages, Windows builds produce an NSIS installer, and macOS builds
+produce an app bundle and DMG. macOS uses the existing `Info.plist` to hide the app from the
+Dock. OS code signing is not configured; update-package signing is separate. Runtime data
+remains in the same per-user config, data, and cache directories.
+
+### Update signing keys
+
+In-app updates require a cargo-packager minisign key pair. Generate it once, outside the
+repository, and keep an offline backup:
+
+```sh
+cargo packager signer generate --path /secure/path/drift-updater.key
+# Creates drift-updater.key (private) and drift-updater.key.pub (public).
+```
+
+Store these in the repository's Actions settings:
+
+| Name | Type | Value |
+| ---- | ---- | ----- |
+| `DRIFT_UPDATE_PUBKEY` | Repository **variable** | entire contents of `drift-updater.key.pub` |
+| `CARGO_PACKAGER_SIGN_PRIVATE_KEY` | Repository **secret** | entire contents of `drift-updater.key` |
+| `CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD` | Repository **secret** | the key's password |
+
+Never commit the private key or its password. Losing the private key means future releases
+cannot update existing installs; recovering requires shipping a manually installed release
+with a new public key. The public key is compiled into release builds through
+`DRIFT_UPDATE_PUBKEY`; local builds without it can still check for releases and open the
+release page, but cannot install updates. A local signed package build needs the same
+environment variables as CI:
+
+```sh
+DRIFT_UPDATE_PUBKEY="$(cat /secure/path/drift-updater.key.pub)" \
+CARGO_PACKAGER_SIGN_PRIVATE_KEY="$(cat /secure/path/drift-updater.key)" \
+CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD='…' \
+cargo packager --release --packages drift-desktop
+```
+
+cargo-packager signs every output, writes `.sig` files, and archives the macOS `.app` as
+`*.app.tar.gz` before signing. The updater verifies the downloaded bytes against
+`DRIFT_UPDATE_PUBKEY` before installation.
 
 ### CI workflow (`.github/workflows/ci.yml`)
 
@@ -263,17 +352,28 @@ Runtime data remains in the same per-user config, data, and cache directories.
    macOS. It installs native Linux development libraries, then runs formatting, Clippy,
    and the workspace tests; no Node.js or web build is needed.
 2. **`bundle`** runs on pushes to `main`, tags `v*`, and manual dispatches (not PRs), after
-   tests pass. It builds native packages and uploads platform artifacts for 14 days.
-3. **`release`** runs only on tags matching `v*`, downloads the artifacts, and creates or
-   updates the GitHub Release with auto-generated notes.
+   tests pass. It builds native packages and uploads platform artifacts (including `.sig`
+   files and the macOS `.app.tar.gz`) for 14 days. Tag builds require the signing secrets and
+   `DRIFT_UPDATE_PUBKEY` variable; non-tag builds remain unsigned previews.
+3. **`release`** runs only on tags matching `v*`. It checks that the tag matches the
+   workspace version in `Cargo.toml`, downloads the artifacts, generates `latest.json` with
+   `scripts/generate-update-manifest.py` (failing if any platform package or signature is
+   missing), and creates or updates the GitHub Release with auto-generated notes. The
+   manifest maps `windows-x86_64` to the NSIS `.exe`, `macos-x86_64` to `.app.tar.gz`, and
+   `linux-x86_64` to the raw `.AppImage`.
 
 Typical release:
 
 ```sh
-# Update the workspace version in Cargo.toml, then:
-git tag v0.1.0
-git push origin v0.1.0
+# Bump [workspace.package] version in Cargo.toml and refresh Cargo.lock, then:
+git tag v0.2.2
+git push origin v0.2.2
 ```
+
+The tag must equal the workspace version with a `v` prefix. `v0.2.1` is the first release
+with the updater, so it must be installed manually on machines running `0.2.0` or older.
+Exercise a live update once with `0.2.1 → 0.2.2` on Windows, macOS (both `~/Applications`
+and `/Applications`), and a Linux AppImage before relying on it more widely.
 
 ### Known CI/runtime coverage gaps
 
@@ -283,6 +383,10 @@ git push origin v0.1.0
   run explicitly on Windows. macOS cannot restore from Trash programmatically with the
   `trash` crate.
 - Installers are not code-signed or notarized in the default configuration.
+- CI checks the signed update artifacts and generated `latest.json`, but it cannot run a real
+  in-app install. Smoke-test Windows NSIS updates, macOS bundle replacement (including the
+  administrator prompt), and AppImage replacement on real machines with a newer published
+  release.
 
 ## License
 

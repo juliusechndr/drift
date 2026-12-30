@@ -36,6 +36,9 @@ pub struct Settings {
     /// Show a notification when new files arrive in the inbox.
     #[serde(default = "default_true")]
     pub notifications: bool,
+    /// Check GitHub for updates and download them in the background.
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -46,6 +49,7 @@ impl Default for Settings {
             theme: None,
             system_accent: true,
             notifications: true,
+            auto_update: true,
         }
     }
 }
@@ -118,6 +122,7 @@ mod tests {
         assert_eq!(settings.theme, None, "theme follows the OS until toggled");
         assert!(settings.system_accent, "system accent is on by default");
         assert!(settings.notifications, "notifications are on by default");
+        assert!(settings.auto_update, "automatic updates are on by default");
     }
 
     #[test]

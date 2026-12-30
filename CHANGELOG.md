@@ -2,6 +2,27 @@
 
 All notable changes to Drift are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - 2026-12-30
+
+### Added
+
+- **In-app updates**: installed Windows copies, macOS app bundles, and Linux AppImages can download, verify, install, and relaunch into a newer GitHub release. Settings → About shows download progress, verification state, retry actions, and **Install and restart**; an **Update ready** banner appears on other tabs with **Install and restart** and **Later**.
+- **Automatic updates**: release builds check GitHub shortly after launch and once every 24 hours, then download a compatible signed update in the background. The new `autoUpdate` preference (on by default, also in Settings) controls background checks and downloads; installing and restarting always ask first.
+- **Clear manual fallbacks**: Linux `.deb` and Pacman installs, development builds, portable Windows copies, and apps run from a DMG show **View release** with an explanation.
+- **Signed release pipeline**: tagged builds sign update packages with cargo-packager's minisign key, publish `.sig` files and the macOS `.app.tar.gz`, validate that the tag matches the workspace version, and generate `latest.json` from the release assets.
+- Tests for version labels, release comparison, macOS bundle detection, AppImage path validation, and Windows install-location matching.
+
+### Changed
+
+- The update checker uses `cargo-packager-updater` 0.2.3 against the release `latest.json` manifest instead of only querying the GitHub Releases API. Builds without `DRIFT_UPDATE_PUBKEY` keep the old check-and-open-release behavior.
+- Installing closes Drift's engine, database, watcher, tray, hotkey, and single-instance listener before replacing program files. Rules, folders, history, and settings are untouched.
+- CI pins cargo-packager to 0.11.8 and uploads signatures and updater archives with the release bundles.
+
+### Notes
+
+- `0.2.0` and older cannot update themselves; install `0.2.1` manually once. Automatic updates begin with the next release after `0.2.1`.
+- Update signatures are distinct from OS code signing, so Windows SmartScreen and macOS Gatekeeper warnings are unchanged. macOS may ask for an administrator password when replacing an app in `/Applications`.
+
 ## [0.2.0] - 2026-12-29
 
 ### Added

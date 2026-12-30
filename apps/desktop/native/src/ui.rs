@@ -19,7 +19,13 @@ use crate::events::{AppEvent, NotifyAction, NotifyActionKind};
 use crate::notify::{self, NotificationStatus, Toast};
 use crate::theme::{self, Palette};
 use crate::tray::NativeRuntime;
-use crate::updates::{self, UpdateState};
+use crate::updates::{
+    self, AvailableUpdate, Update, UpdateEvent, UpdateExit, UpdateExitHandle, UpdateState,
+};
+
+const AUTO_CHECK_STARTUP_DELAY: Duration = Duration::from_secs(8);
+const AUTO_CHECK_ENABLE_DELAY: Duration = Duration::from_secs(1);
+const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 type AccentRgb = (u8, u8, u8);
 
@@ -117,8 +123,14 @@ pub struct DriftApp {
     pending_refocus: bool,
     quit_requested: bool,
     update_state: UpdateState,
-    update_tx: Sender<UpdateState>,
-    update_rx: Receiver<UpdateState>,
+    update_tx: Sender<UpdateEvent>,
+    update_rx: Receiver<UpdateEvent>,
+    pending_update: Option<Update>,
+    ready_bytes: Option<Vec<u8>>,
+    confirm_update_install: bool,
+    update_banner_dismissed: bool,
+    next_auto_check_at: Option<Instant>,
+    update_exit: UpdateExitHandle,
 }
 
 impl RuleEditor {
@@ -479,6 +491,7 @@ impl DriftApp {
         ctx: egui::Context,
         show_at_start: bool,
         initial_action: Option<NotifyAction>,
+        update_exit: UpdateExitHandle,
     ) -> Self {
         theme::install_fonts(&ctx);
         native.start_event_pump(ctx.clone());
@@ -520,6 +533,13 @@ impl DriftApp {
             update_state: UpdateState::Idle,
             update_tx,
             update_rx,
+            pending_update: None,
+            ready_bytes: None,
+            confirm_update_install: false,
+            update_banner_dismissed: false,
+            next_auto_check_at: updates::automatic_checks_supported()
+                .then(|| Instant::now() + AUTO_CHECK_STARTUP_DELAY),
+            update_exit,
         };
         app.refresh_all();
         if !show_at_start
@@ -2695,17 +2715,420 @@ impl DriftApp {
             });
     }
 
-    fn start_update_check(&mut self) {
+    fn start_update_check(&mut self, automatic: bool) {
+        if self.pending_update.is_some()
+            || !matches!(
+                self.update_state,
+                UpdateState::Idle | UpdateState::UpToDate | UpdateState::Failed { .. }
+            )
+        {
+            return;
+        }
         self.update_state = UpdateState::Checking;
         let tx = self.update_tx.clone();
-        let result = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("drift-update-check".to_owned())
             .spawn(move || {
-                let _ = tx.send(updates::check_latest());
+                let result = updates::check_for_update();
+                let _ = tx.send(UpdateEvent::Checked { automatic, result });
             });
-        if let Err(error) = result {
-            self.update_state =
-                UpdateState::Failed(format!("could not start update check: {error}"));
+        if let Err(error) = spawned {
+            let detail = format!("could not start update check: {error}");
+            if automatic {
+                tracing::warn!(%detail, "automatic update check could not start");
+                self.update_state = UpdateState::Idle;
+                self.schedule_next_auto_check();
+            } else {
+                self.update_state = UpdateState::Failed {
+                    summary: "Couldn't check for updates".to_owned(),
+                    detail,
+                };
+            }
+        }
+    }
+
+    fn start_update_download(&mut self, update: Update) {
+        let version = updates::version_label(&update.version);
+        self.update_state = UpdateState::Downloading {
+            version: version.clone(),
+            downloaded: 0,
+            total: None,
+        };
+        self.ready_bytes = None;
+        self.confirm_update_install = false;
+
+        let tx = self.update_tx.clone();
+        let progress_tx = tx.clone();
+        let progress_version = version.clone();
+        let thread_version = version.clone();
+        let spawned = std::thread::Builder::new()
+            .name("drift-update-download".to_owned())
+            .spawn(move || {
+                let downloaded = updates::download_update(&update, move |downloaded, total| {
+                    let _ = progress_tx.send(UpdateEvent::Progress {
+                        version: progress_version.clone(),
+                        downloaded,
+                        total,
+                    });
+                });
+                match downloaded {
+                    Ok(bytes) => {
+                        let _ = tx.send(UpdateEvent::Downloaded {
+                            update: Box::new(update),
+                            bytes,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = tx.send(UpdateEvent::DownloadFailed {
+                            version: thread_version,
+                            error,
+                        });
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            self.update_state = UpdateState::Failed {
+                summary: format!("Couldn't download update {version}"),
+                detail: format!("could not start the download: {error}"),
+            };
+        }
+    }
+
+    fn schedule_next_auto_check(&mut self) {
+        self.next_auto_check_at =
+            updates::automatic_checks_supported().then(|| Instant::now() + AUTO_CHECK_INTERVAL);
+    }
+
+    fn maybe_start_auto_update_check(&mut self) {
+        if !updates::automatic_checks_supported()
+            || !self.backend.auto_update()
+            || self.pending_update.is_some()
+            || !matches!(
+                self.update_state,
+                UpdateState::Idle | UpdateState::UpToDate | UpdateState::Failed { .. }
+            )
+        {
+            return;
+        }
+        let Some(due) = self.next_auto_check_at else {
+            return;
+        };
+        if Instant::now() >= due {
+            self.start_update_check(true);
+        }
+    }
+
+    fn handle_update_event(&mut self, ctx: &egui::Context, event: UpdateEvent) {
+        match event {
+            UpdateEvent::Checked { automatic, result } => {
+                if !matches!(self.update_state, UpdateState::Checking) {
+                    return;
+                }
+                self.schedule_next_auto_check();
+                match result {
+                    Ok(Some(AvailableUpdate::Updatable(update))) => {
+                        let update = *update;
+                        let version = updates::version_label(&update.version);
+                        self.pending_update = Some(update.clone());
+                        self.ready_bytes = None;
+                        self.update_banner_dismissed = false;
+                        if automatic && self.backend.auto_update() {
+                            self.start_update_download(update);
+                        } else {
+                            self.update_state = UpdateState::Available { version };
+                        }
+                    }
+                    Ok(Some(AvailableUpdate::Manual {
+                        version, reason, ..
+                    })) => {
+                        self.pending_update = None;
+                        self.ready_bytes = None;
+                        self.update_state = UpdateState::Manual { version, reason };
+                    }
+                    Ok(None) => {
+                        self.pending_update = None;
+                        self.ready_bytes = None;
+                        self.update_state = UpdateState::UpToDate;
+                    }
+                    Err(error) => {
+                        if automatic {
+                            tracing::warn!(%error, "automatic update check failed");
+                            self.update_state = UpdateState::Idle;
+                        } else {
+                            self.update_state = UpdateState::Failed {
+                                summary: "Couldn't check for updates".to_owned(),
+                                detail: error,
+                            };
+                        }
+                    }
+                }
+            }
+            UpdateEvent::Progress {
+                version,
+                downloaded,
+                total,
+            } => {
+                let current = matches!(
+                    &self.update_state,
+                    UpdateState::Downloading { version: current, .. } if current == &version
+                );
+                if current {
+                    self.update_state = UpdateState::Downloading {
+                        version,
+                        downloaded,
+                        total,
+                    };
+                }
+            }
+            UpdateEvent::Downloaded { update, bytes } => {
+                let update = *update;
+                let version = updates::version_label(&update.version);
+                let current = matches!(
+                    &self.update_state,
+                    UpdateState::Downloading { version: current, .. } if current == &version
+                );
+                if current {
+                    self.pending_update = Some(update);
+                    self.ready_bytes = Some(bytes);
+                    self.confirm_update_install = false;
+                    self.update_banner_dismissed = false;
+                    self.update_state = UpdateState::Ready {
+                        version: version.clone(),
+                    };
+                    tracing::info!(%version, "update downloaded and verified");
+                    ctx.request_repaint();
+                }
+            }
+            UpdateEvent::DownloadFailed { version, error } => {
+                let current = matches!(
+                    &self.update_state,
+                    UpdateState::Downloading { version: current, .. } if current == &version
+                );
+                if current {
+                    self.update_state = UpdateState::Failed {
+                        summary: format!("Couldn't download update {version}"),
+                        detail: error,
+                    };
+                }
+            }
+            UpdateEvent::Installed { version } => {
+                self.update_state = UpdateState::Installed { version };
+                self.quit_requested = true;
+                ctx.request_repaint();
+            }
+            UpdateEvent::InstallFailed { version, error } => {
+                self.update_state = UpdateState::Failed {
+                    summary: format!("Couldn't install update {version}"),
+                    detail: error,
+                };
+            }
+        }
+    }
+
+    fn begin_install(&mut self, ctx: &egui::Context) {
+        let _ = ctx;
+        self.confirm_update_install = false;
+        let Some(update) = self.pending_update.clone() else {
+            return;
+        };
+        let version = updates::version_label(&update.version);
+        match updates::install_support() {
+            updates::InstallSupport::Supported => {}
+            updates::InstallSupport::Unsupported(reason) => {
+                self.update_state = UpdateState::Manual { version, reason };
+                return;
+            }
+        }
+        let Some(bytes) = self.ready_bytes.take() else {
+            self.start_update_download(update);
+            return;
+        };
+        self.update_state = UpdateState::Installing {
+            version: version.clone(),
+        };
+
+        #[cfg(windows)]
+        {
+            record_update_exit(
+                &self.update_exit,
+                UpdateExit::Install {
+                    update: Box::new(update),
+                    bytes,
+                },
+            );
+            self.quit_requested = true;
+            ctx.request_repaint();
+        }
+
+        #[cfg(not(windows))]
+        {
+            let tx = self.update_tx.clone();
+            let exit = self.update_exit.clone();
+            let thread_version = version.clone();
+            let spawned = std::thread::Builder::new()
+                .name("drift-update-install".to_owned())
+                .spawn(move || match updates::install_update(&update, bytes) {
+                    Ok(()) => {
+                        record_update_exit(&exit, UpdateExit::Relaunch);
+                        let _ = tx.send(UpdateEvent::Installed {
+                            version: thread_version,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = tx.send(UpdateEvent::InstallFailed {
+                            version: thread_version,
+                            error,
+                        });
+                    }
+                });
+            if let Err(error) = spawned {
+                self.update_state = UpdateState::Failed {
+                    summary: format!("Couldn't start installing update {version}"),
+                    detail: error.to_string(),
+                };
+            }
+        }
+    }
+
+    fn should_draw_update_banner(&self) -> bool {
+        if self.confirm_update_install {
+            return true;
+        }
+        self.view != View::Settings
+            && matches!(
+                self.update_state,
+                UpdateState::Ready { .. } | UpdateState::Installing { .. }
+            )
+    }
+
+    fn draw_update_banner(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette;
+        let state = self.update_state.clone();
+        let confirming = self.confirm_update_install;
+        let has_draft = self.rule_editor.is_some();
+        let mut start_confirm = false;
+        let mut cancel_confirm = false;
+        let mut dismiss = false;
+        let mut install_now = false;
+
+        egui::Frame::new()
+            .fill(palette.pale_blue)
+            .stroke(Stroke::new(1.5, palette.blue))
+            .corner_radius(8)
+            .inner_margin(12)
+            .show(ui, |ui| match &state {
+                UpdateState::Ready { version } if confirming => {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(format!("Install Drift {version} and restart?"))
+                                .font(theme::semibold(14.0))
+                                .color(palette.blue),
+                        );
+                        let mut detail = "Drift will close, install the update, and reopen. Your rules, folders, and inbox stay as they are.".to_owned();
+                        if has_draft {
+                            detail.push_str(" Any unsaved rule changes will be discarded.");
+                        }
+                        ui.label(
+                            RichText::new(detail)
+                                .font(theme::regular(13.5))
+                                .color(palette.ink),
+                        );
+                        ui.add_space(4.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if primary_button(
+                                ui,
+                                &palette,
+                                "Install and restart",
+                                "",
+                                "Confirm installing the update now",
+                            )
+                            .clicked()
+                            {
+                                install_now = true;
+                            }
+                            if plain_button(
+                                ui,
+                                "Cancel",
+                                "Keep Drift open without installing",
+                            )
+                            .clicked()
+                            {
+                                cancel_confirm = true;
+                            }
+                        });
+                    });
+                }
+                UpdateState::Ready { version } => {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("Update ready")
+                                    .font(theme::semibold(14.0))
+                                    .color(palette.blue),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Drift {version} is downloaded and verified."
+                                ))
+                                .font(theme::regular(13.5))
+                                .color(palette.ink),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if primary_button(
+                                ui,
+                                &palette,
+                                "Install and restart",
+                                "",
+                                "Install the update and reopen Drift",
+                            )
+                            .clicked()
+                            {
+                                start_confirm = true;
+                            }
+                            if plain_button(
+                                ui,
+                                "Later",
+                                "Remind me from Settings → About",
+                            )
+                            .clicked()
+                            {
+                                dismiss = true;
+                            }
+                        });
+                    });
+                }
+                UpdateState::Installing { version } => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("Installing Drift {version}…"))
+                                .font(theme::semibold(14.0))
+                                .color(palette.blue),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Follow any system prompt to finish; Drift reopens when it's done.",
+                            )
+                            .font(theme::regular(13.5))
+                            .color(palette.ink),
+                        );
+                    });
+                }
+                _ => {}
+            });
+
+        if start_confirm {
+            self.confirm_update_install = true;
+        }
+        if cancel_confirm {
+            self.confirm_update_install = false;
+        }
+        if dismiss {
+            self.update_banner_dismissed = true;
+        }
+        if install_now {
+            let ctx = ui.ctx().clone();
+            self.begin_install(&ctx);
         }
     }
 
@@ -2891,6 +3314,42 @@ impl DriftApp {
                 });
                 settings_divider(ui);
 
+                // Automatic updates.
+                settings_row(ui, &palette, "Automatic updates", |ui| {
+                    let enabled = self.backend.auto_update();
+                    let access = format!(
+                        "Automatic updates. Currently {}.",
+                        if enabled { "on" } else { "off" }
+                    );
+                    let response =
+                        switch(ui, &palette, enabled, &access).on_hover_text(if enabled {
+                            "Stop checking GitHub and downloading updates in the background"
+                        } else {
+                            "Check GitHub and download updates in the background"
+                        });
+                    if widget_activated(ui, &response) {
+                        match self.backend.set_auto_update(!enabled) {
+                            Ok(()) => {
+                                if !enabled
+                                    && updates::automatic_checks_supported()
+                                    && self.pending_update.is_none()
+                                    && matches!(
+                                        self.update_state,
+                                        UpdateState::Idle
+                                            | UpdateState::UpToDate
+                                            | UpdateState::Failed { .. }
+                                    )
+                                {
+                                    self.next_auto_check_at =
+                                        Some(Instant::now() + AUTO_CHECK_ENABLE_DELAY);
+                                }
+                            }
+                            Err(error) => self.set_error(error),
+                        }
+                    }
+                });
+                settings_divider(ui);
+
                 // Shortcut (display-only: editable in settings.json, applied on restart).
                 settings_row(ui, &palette, "Global shortcut", |ui| {
                     ui.label(
@@ -2904,7 +3363,10 @@ impl DriftApp {
 
                 // About.
                 let update_state = self.update_state.clone();
+                let has_pending_update = self.pending_update.is_some();
                 let mut check_for_update = false;
+                let mut download_update = false;
+                let mut request_install = false;
                 let mut open_url: Option<String> = None;
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
@@ -2975,7 +3437,50 @@ impl DriftApp {
                                         .color(palette.sage),
                                 );
                             }
-                            UpdateState::Available { version, url } => {
+                            UpdateState::Available { version } => {
+                                if primary_button(
+                                    ui,
+                                    &palette,
+                                    "Download update",
+                                    "",
+                                    "Download and verify this update",
+                                )
+                                .clicked()
+                                {
+                                    download_update = true;
+                                }
+                                ui.label(
+                                    RichText::new(format!("Update {version} available"))
+                                        .font(theme::regular(13.5))
+                                        .color(palette.accent_text),
+                                );
+                            }
+                            UpdateState::Downloading { version, .. } => {
+                                ui.label(
+                                    RichText::new(format!("Downloading {version}…"))
+                                        .font(theme::regular(13.5))
+                                        .color(palette.muted),
+                                );
+                            }
+                            UpdateState::Ready { version } => {
+                                if primary_button(
+                                    ui,
+                                    &palette,
+                                    "Install and restart",
+                                    "",
+                                    "Install the update and reopen Drift",
+                                )
+                                .clicked()
+                                {
+                                    request_install = true;
+                                }
+                                ui.label(
+                                    RichText::new(format!("Update {version} ready"))
+                                        .font(theme::regular(13.5))
+                                        .color(palette.accent_text),
+                                );
+                            }
+                            UpdateState::Manual { version, .. } => {
                                 if primary_button(
                                     ui,
                                     &palette,
@@ -2985,7 +3490,7 @@ impl DriftApp {
                                 )
                                 .clicked()
                                 {
-                                    open_url = Some(url.clone());
+                                    open_url = Some(updates::release_url(version));
                                 }
                                 ui.label(
                                     RichText::new(format!("Update {version} available"))
@@ -2993,24 +3498,134 @@ impl DriftApp {
                                         .color(palette.accent_text),
                                 );
                             }
-                            UpdateState::Failed(error) => {
-                                if plain_button(ui, "Try again", "Check GitHub for updates again")
-                                    .clicked()
-                                {
-                                    check_for_update = true;
+                            UpdateState::Installing { version } => {
+                                ui.label(
+                                    RichText::new(format!("Installing {version}…"))
+                                        .font(theme::regular(13.5))
+                                        .color(palette.muted),
+                                );
+                            }
+                            UpdateState::Installed { .. } => {
+                                ui.label(
+                                    RichText::new("Restarting…")
+                                        .font(theme::regular(13.5))
+                                        .color(palette.muted),
+                                );
+                            }
+                            UpdateState::Failed { summary, detail } => {
+                                let retry_label = if has_pending_update {
+                                    "Try download again"
+                                } else {
+                                    "Try again"
+                                };
+                                if plain_button(ui, retry_label, "Retry the update").clicked() {
+                                    if has_pending_update {
+                                        download_update = true;
+                                    } else {
+                                        check_for_update = true;
+                                    }
                                 }
                                 ui.label(
-                                    RichText::new("Couldn't check updates")
+                                    RichText::new(summary.as_str())
                                         .font(theme::regular(13.5))
                                         .color(palette.muted),
                                 )
-                                .on_hover_text(error.as_str());
+                                .on_hover_text(detail.as_str());
                             }
                         },
                     );
                 });
+                match &update_state {
+                    UpdateState::Downloading {
+                        version,
+                        downloaded,
+                        total,
+                    } => {
+                        ui.add_space(6.0);
+                        match total.filter(|total| *total > 0) {
+                            Some(total) => {
+                                let fraction = (*downloaded as f32 / total as f32).clamp(0.0, 1.0);
+                                let percent = (fraction * 100.0).round() as u32;
+                                ui.add(
+                                    egui::ProgressBar::new(fraction)
+                                        .desired_width(ui.available_width())
+                                        .fill(palette.accent_fill),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} of {} · {percent}%",
+                                        format_size(*downloaded),
+                                        format_size(total)
+                                    ))
+                                    .font(theme::regular(13.0))
+                                    .color(palette.muted),
+                                );
+                            }
+                            None => {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Downloading {version} · {}",
+                                        format_size(*downloaded)
+                                    ))
+                                    .font(theme::regular(13.0))
+                                    .color(palette.muted),
+                                );
+                            }
+                        }
+                        ui.add_space(2.0);
+                        if plain_button(ui, "Release notes", "Open this release on GitHub")
+                            .clicked()
+                        {
+                            open_url = Some(updates::release_url(version));
+                        }
+                    }
+                    UpdateState::Available { version } | UpdateState::Ready { version } => {
+                        ui.add_space(2.0);
+                        if plain_button(ui, "Release notes", "Open this release on GitHub")
+                            .clicked()
+                        {
+                            open_url = Some(updates::release_url(version));
+                        }
+                    }
+                    UpdateState::Manual { version, reason } => {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(reason.as_str())
+                                .font(theme::regular(13.0))
+                                .color(palette.muted),
+                        );
+                        ui.add_space(2.0);
+                        if plain_button(ui, "Release notes", "Open this release on GitHub")
+                            .clicked()
+                        {
+                            open_url = Some(updates::release_url(version));
+                        }
+                    }
+                    UpdateState::Failed { detail, .. } => {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(detail.as_str())
+                                    .font(theme::regular(13.0))
+                                    .color(palette.muted),
+                            );
+                            if plain_button(ui, "GitHub releases", "Open the Drift releases page")
+                                .clicked()
+                            {
+                                open_url = Some(updates::RELEASES_URL.to_owned());
+                            }
+                        });
+                    }
+                    _ => {}
+                }
                 if check_for_update {
-                    self.start_update_check();
+                    self.start_update_check(false);
+                }
+                if download_update && let Some(update) = self.pending_update.clone() {
+                    self.start_update_download(update);
+                }
+                if request_install {
+                    self.confirm_update_install = true;
                 }
                 if let Some(url) = open_url {
                     let _ = opener::open(&url);
@@ -3046,8 +3661,8 @@ impl eframe::App for DriftApp {
         while let Ok(change) = self.changes.try_recv() {
             self.refresh_changed(change, ctx);
         }
-        while let Ok(state) = self.update_rx.try_recv() {
-            self.update_state = state;
+        while let Ok(event) = self.update_rx.try_recv() {
+            self.handle_update_event(ctx, event);
         }
         for action in std::mem::take(&mut self.pending_actions) {
             self.handle_notify_action(ctx, action);
@@ -3082,6 +3697,10 @@ impl eframe::App for DriftApp {
                 AppEvent::Quit => self.quit_requested = true,
                 AppEvent::Action(action) => self.handle_notify_action(ctx, action),
             }
+        }
+
+        if !self.quit_requested {
+            self.maybe_start_auto_update_check();
         }
 
         if self
@@ -3145,6 +3764,10 @@ impl eframe::App for DriftApp {
                             ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
                             self.draw_header(ui);
                             ui.add_space(8.0);
+                            if self.should_draw_update_banner() {
+                                self.draw_update_banner(ui);
+                                ui.add_space(8.0);
+                            }
                             if self.notice.is_some() {
                                 self.draw_notice(ui);
                                 ui.add_space(8.0);
@@ -3213,6 +3836,12 @@ impl eframe::App for DriftApp {
         }
         ctx.request_repaint_after(Duration::from_millis(250));
     }
+}
+
+fn record_update_exit(handle: &UpdateExitHandle, exit: UpdateExit) {
+    *handle
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(exit);
 }
 
 fn field_label(ui: &mut egui::Ui, palette: &Palette, label: &str) {

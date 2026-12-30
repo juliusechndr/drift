@@ -10,7 +10,7 @@ mod tray;
 mod ui;
 mod updates;
 
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::{
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
@@ -107,7 +107,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let update_exit: updates::UpdateExitHandle = Arc::new(Mutex::new(None));
+    let app_update_exit = Arc::clone(&update_exit);
+    let result = eframe::run_native(
         "Drift",
         options,
         Box::new(move |creation| {
@@ -120,10 +122,38 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 creation.egui_ctx.clone(),
                 show_at_start,
                 launch.initial_action,
+                app_update_exit,
             )))
         }),
-    )?;
+    );
+    // The app has been dropped here, so the service, database, tray, hotkey,
+    // and single-instance listener are all closed before an installer runs.
+    finish_update_exit(update_exit);
+    result?;
     Ok(())
+}
+
+fn finish_update_exit(handle: updates::UpdateExitHandle) {
+    let exit = handle
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let Some(exit) = exit else {
+        return;
+    };
+    match exit {
+        updates::UpdateExit::Install { update, bytes } => {
+            tracing::info!(
+                version = %updates::version_label(&update.version),
+                "installing update after shutting down"
+            );
+            if let Err(error) = updates::install_update(&update, bytes) {
+                tracing::error!(%error, "could not install update; reopening the current version");
+                updates::relaunch();
+            }
+        }
+        updates::UpdateExit::Relaunch => updates::relaunch(),
+    }
 }
 
 /// Refreshes Windows' shell icon cache for this executable. Upgrades replace the
